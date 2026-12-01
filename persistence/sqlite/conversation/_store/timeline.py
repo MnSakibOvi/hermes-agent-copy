@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
+from session_rules.typed_ask import typed_ask_view
 from session_rules.turns import (
     HOOK_WAKE_PREFIX, STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
     user_originated_turn_view,
@@ -50,11 +51,12 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
     })
     if message is None or user_originated_turn_view(message) is None:
         return ""
-    content = message.get("content")
     if display_kind == STEER_DISPLAY_KIND:  # the user's words, not the marker wrapping them
-        content = steer_marker_text(flatten_message_text(content))
+        content = steer_marker_text(flatten_message_text(message.get("content")))
         if content is None:
             return ""
+    else:
+        content = (typed_ask_view(message) or message).get("content")
     if isinstance(content, list):
         content = " ".join(
             part if isinstance(part, str) else part.get("text", "")

@@ -19,6 +19,7 @@
     "../browser-provider-plugin",
     "../terminal-environment-plugin",
     "../delegation-provider-plugin",
+    "../screen-provider-plugin",
     "application-declarations",
     "catalog-submission",
     "public-api"

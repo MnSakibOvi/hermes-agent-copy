@@ -5355,6 +5355,10 @@ export interface CanonicalSessionInfo {
   release_date?: string | null
   update_behind?: unknown | null
   update_command?: string | null
+  index_format?: string | null
+  skill_filter_active?: boolean | null
+  max_tokens?: number | null
+  cost_awareness?: boolean | null
   branch?: string | null
   project?: ProjectRef | null
   system_prompt?: string | null
@@ -5819,6 +5823,10 @@ export interface CanonicalSnapshotInfo {
   release_date?: string | null
   update_behind?: unknown | null
   update_command?: string | null
+  index_format?: string | null
+  skill_filter_active?: boolean | null
+  max_tokens?: number | null
+  cost_awareness?: boolean | null
   branch?: string | null
   project?: ProjectRef | null
   system_prompt?: string | null

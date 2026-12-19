@@ -15,7 +15,7 @@ import logging
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from agent.delegation_provider import (
     RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError,
@@ -337,11 +337,13 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
 
 
 def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, Any], parent_agent: Any,
-                        ) -> tuple[list[TaskRoute], Optional[str]]:
+                        skill_writes: Optional[Sequence[bool]] = None) -> tuple[list[TaskRoute], Optional[str]]:
     """One :class:`TaskRoute` per task from the backend the session's ``delegate_task`` was built from (else
     ``delegation.backend``), or ``([], error)`` when that backend cannot run (fails closed, never another backend).
     A task the backend cannot route gets a route with ``error`` set; its siblings are unaffected. Identical routes
-    resolve credentials once per call (the default backend resolves exactly once)."""
+    resolve credentials once per call (the default backend resolves exactly once). ``skill_writes`` holds the
+    trusted caller's per-task skill-write grants, so a toolset cap is judged with the grant its child is built with
+    (agent/subagents/skill_writes.py)."""
     from agent.delegation_backends import pinned_backend
     if pinned := pinned_backend(parent_agent):
         config = {**config, "backend": pinned}
@@ -360,7 +362,8 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
             task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
             if task_route.toolsets:
                 from agent.subagents.toolsets import route_cap_error
-                if cap_error := route_cap_error(parent_agent, task_route.toolsets):
+                granted = bool(skill_writes and i < len(skill_writes) and skill_writes[i] is True)
+                if cap_error := route_cap_error(parent_agent, task_route.toolsets, skill_writes=granted):
                     raise DelegationRouteError(f"Task {i}: {cap_error}")
             routes.append(replace(task_route, request=request))
         except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals

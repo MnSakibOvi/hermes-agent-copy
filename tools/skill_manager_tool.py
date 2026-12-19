@@ -43,6 +43,7 @@ from tools.skill_manager_scan import (
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
 from tools.skills_tool import _skills_dir
 from tools.skill_usage import _held_locks, skill_file_lock
+from agent.subagents.skill_writes import skill_writes_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -824,6 +825,10 @@ def skill_manage(
     session_id: str | None = None, operations=None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
     see _skill_manage_batch) overrides the flat fields."""
+    # A delegated child writes skills only under its trusted caller's grant (agent/subagents/skill_writes.py).
+    # Checked here, not only by the child's tools[], so every shape and every route to the handler is covered.
+    if (child_refusal := skill_writes_refusal()) is not None:
+        return tool_error(child_refusal, success=False)
     if operations is not None:
         return _skill_manage_batch(
             operations, default_name=name or None, task_id=task_id, session_id=session_id)

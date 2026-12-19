@@ -401,8 +401,19 @@ Certain tools are blocked for subagents even when the parent has them:
 - `send_message` — no cross-platform side effects
 - `cronjob_manage` — no scheduling more work in the parent's name
 - `desktop_project` — no changing the parent session's working directory
+- `skill_manage` — no creating, editing or deleting skills. Children keep `skills_list` and `skill_view`, so they can read and follow skills. A child that wants a skill changed says so in its result and the parent applies it.
 
 Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work.
+
+### Skill writes from subagents
+
+`skill_manage` is removed from every child's tool list, whether the parent has the `skills` toolset, a bundle such as `hermes-cli`, or every tool. Calls are refused at dispatch too, so a child cannot reach it through the flat or `operations` shape, `execute_code` or a stale tool list. The refusal comes before any staging, so nothing waits in `skills.write_approval` for a refused call. A child's skills index tells it to report skill fixes in its final response instead of patching them; the parent's prompt is unchanged.
+
+Python code that calls `agent.subagents.spawn.delegate_task` directly can grant skill writes to chosen tasks with `skill_write_grants`: a list with one `True`/`False` per task (default: none). The grant is refused unless the caller is a top-level agent that holds `skill_manage`, and for a task routed to another profile. The model-facing `delegate_task` tool has no such field. A grant never adds a tool. It only keeps `skill_manage` when the child would otherwise have it. A route whose `toolsets` cap leaves it out (for example `["file"]`) produces a child without `skill_manage`, grant or not. A cap of exactly `["skill_writes"]` gives `skill_manage` alone, and it passes the route check only for a granted task. Every call is re-checked: it is refused unless the child and the parent that granted it both still hold `skill_manage`, directly or deferred behind `tool_call`. A grant applies only to that child: its own subagents are denied, and a child resumed with `action: "continue"` or restarted after an interruption runs without it. A granted child still meets skill locks, `skills.write_approval` staging and the skill content scan.
+
+`write_file` and `patch` refuse a child's writes into a skills directory, including a granted child's: the profile's `skills/`, `skills.create_dir` (even before it exists) and every `skills.external_dirs` entry. This covers new files, overwrites, V4A add/update/delete and both ends of a move, after resolving `..`, links and, on Windows, case and trailing dots. A child's skill changes therefore always go through `skill_manage`. Writes to ordinary project files are unaffected, and so are the parent's file tools.
+
+This is a tool policy, not a sandbox. `terminal` and `execute_code` run arbitrary shell commands and Python, which can still write files, including skill files on disk; there, only user-locked skills get a best-effort command check. A program a child starts (for example another `hermes` process) runs under its own configuration. Remove `terminal` and `code_execution` from the parent if a child must not change skill files at all.
 
 ### What a worker can inherit and return
 
@@ -765,7 +776,7 @@ For **durable execution** that must survive session closure or process restart, 
 - Each subagent gets its **own terminal session** (separate from the parent)
 - Subagents inherit the parent's enabled toolsets; the model cannot select or widen them per call
 - **Nested delegation is opt-in** — children can delegate further only when `max_spawn_depth` is raised from its default of 1 (flat); the runtime decides from depth. Disable globally with `orchestrator_enabled: false`.
-- Leaf subagents **cannot** call: `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob_manage`, `desktop_project`. Orchestrator subagents retain `delegate_task` but keep the other blocks. Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work instead of burning reasoning iterations.
+- Leaf subagents **cannot** call: `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob_manage`, `desktop_project`, `skill_manage` (skill reads stay; see [Skill writes from subagents](#skill-writes-from-subagents)). Orchestrator subagents retain `delegate_task` but keep the other blocks. Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work instead of burning reasoning iterations.
 - **Cancellation follows ownership** — `/stop` or closing/resetting the owning session ends its background children and the synchronous descendants beneath them; see [Lifetime and Durability](#lifetime-and-durability) for what reaches the parent
 - Only the final summary enters the parent's context, keeping token usage efficient
 - Subagents inherit the parent's **API key, provider configuration, and credential pool** (enabling key rotation on rate limits)

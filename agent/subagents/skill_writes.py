@@ -79,6 +79,9 @@ def grant_skill_writes(child: Any, parent_agent: Any, requested: bool) -> bool:
     """Stamp a freshly built child with its effective grant: the trusted request, and only when the child it
     produced actually holds ``skill_manage`` (route caps and disabled toolsets applied). Returns the grant."""
     granted = requested is True and agent_holds_skill_manage(child)
+    from tools.skill_lock import _child_skill_roots
+    # The builder's skill roots, read now in its own scope: a profile route later moves the child's active home.
+    child._delegate_parent_skill_roots = tuple(_child_skill_roots())
     child._delegate_skill_writes = granted
     child._delegate_skill_grantor = weakref.ref(parent_agent) if granted else None
     return granted
@@ -87,8 +90,10 @@ def grant_skill_writes(child: Any, parent_agent: Any, requested: bool) -> bool:
 @contextmanager
 def child_skill_writes(child: Any) -> Iterator[None]:
     """Scope a child's turn: its grant (``child._delegate_skill_writes is True``) covers only this child.
+    The file guard also keeps refusing the skill roots of the parents that built it (inside a profile route too).
     Enter it inside the child's ``delegated_child_context``."""
     from agent.delegation_context import current_delegation_id
+    from tools.skill_lock import _INHERITED_CHILD_ROOTS
 
     grant = None
     if getattr(child, "_delegate_skill_writes", False) is True:
@@ -97,9 +102,12 @@ def child_skill_writes(child: Any) -> Iterator[None]:
         except TypeError:  # an object that cannot be weakly referenced holds no grant
             grant = None
     token = _GRANT.set(grant)
+    roots_token = _INHERITED_CHILD_ROOTS.set(
+        tuple(dict.fromkeys((*_INHERITED_CHILD_ROOTS.get(), *getattr(child, "_delegate_parent_skill_roots", ())))))
     try:
         yield
     finally:
+        _INHERITED_CHILD_ROOTS.reset(roots_token)
         _GRANT.reset(token)
 
 

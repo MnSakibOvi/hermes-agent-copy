@@ -19,6 +19,7 @@ import itertools
 import os
 import re
 import shlex
+from contextvars import ContextVar
 from typing import Iterable
 
 from agent.delegation_context import is_delegated_child_context
@@ -196,12 +197,19 @@ def _entry_keys(path: "str | os.PathLike[str]") -> list[str]:
     return list(dict.fromkeys((entry, target)))
 
 
+# Roots of every ancestor that built the running child, captured in the ancestor's own profile scope: a profile
+# route (agent/subagents/routes.py::child_profile_scope) moves the active home, so the active config alone names
+# only the child profile's roots.
+_INHERITED_CHILD_ROOTS: ContextVar[tuple[str, ...]] = ContextVar("hermes_child_inherited_skill_roots", default=())
+
+
 def _child_skill_roots() -> list[str]:
     """Every skills directory a child must not write with file tools: the profile's, ``skills.create_dir``
-    (even before it exists) and each configured ``skills.external_dirs`` entry (existing or not)."""
+    (even before it exists) and each configured ``skills.external_dirs`` entry (existing or not), plus the
+    roots inherited from the parents that built this child."""
     roots = [get_skills_dir(), get_skill_create_dir()]
     roots += [_home_relative(_expand_path(e)) for e in _config_str_list((_skills_cfg() or {}).get("external_dirs"))]
-    return list(dict.fromkeys(_norm_key(r) for r in roots if r is not None))
+    return list(dict.fromkeys([*(_norm_key(r) for r in roots if r is not None), *_INHERITED_CHILD_ROOTS.get()]))
 
 
 def child_skill_root_refusal(paths: Iterable[str]) -> str | None:

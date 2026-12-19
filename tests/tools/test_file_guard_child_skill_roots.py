@@ -249,3 +249,83 @@ def test_the_parent_still_moves_a_relative_outward_link(tree, monkeypatch):
     out = _v4a("*** Move File: outward-rel -> moved-rel")
     assert "error" not in out, out
     assert not os.path.lexists(link) and os.path.lexists(link.parent / "moved-rel")
+
+
+def _routed_child(tree, granted=False):
+    """A child on a profile route, entered the way child_run enters a turn: the route switches the active home to
+    a synthetic child profile with its own skills, external and create roots (stamped at build in the parent)."""
+    from contextlib import ExitStack
+
+    from agent.delegation_context import delegated_child_context
+    from agent.subagents.routes import child_profile_scope
+    from agent.subagents.skill_writes import child_skill_writes, grant_skill_writes
+
+    child_home = tree["root"] / "child-profile"
+    (child_home / "skills" / "own").mkdir(parents=True, exist_ok=True)
+    (child_home / "skills" / "own" / "SKILL.md").write_text("---\nname: own\ndescription: x\n---\nbody\n",
+                                                            encoding="utf-8")
+    child_ext, child_created = tree["root"] / "child-external", tree["root"] / "child-created"
+    child_ext.mkdir(exist_ok=True)
+    (child_home / "config.yaml").write_text(
+        f"skills:\n  create_dir: '{child_created.as_posix()}'\n  external_dirs:\n    - '{child_ext.as_posix()}'\n",
+        encoding="utf-8")
+
+    class _Agent:
+        valid_tool_names = {"skills_list", "skill_view", "skill_manage", "write_file", "patch"}
+        enabled_toolsets, disabled_toolsets = None, []
+
+    parent, child = _Agent(), _Agent()
+    grant_skill_writes(child, parent, granted)  # spawn stamps the child in the parent's scope
+    child._delegate_profile_home = child_home
+    stack = ExitStack()
+    stack.callback(lambda keep=(parent, child): None)
+    stack.enter_context(child_profile_scope(child))
+    stack.enter_context(delegated_child_context("child-session"))
+    stack.enter_context(child_skill_writes(child))
+    return stack, child, child_home
+
+
+@pytest.mark.parametrize("granted", [False, True], ids=["ungranted", "granted"])
+def test_a_routed_child_keeps_the_parent_skill_roots_and_its_own(tree, granted):
+    """child_profile_scope moves the active home to the child's profile: the parent's skills, create_dir and
+    external_dirs must stay refused alongside the child profile's own roots."""
+    from hermes_constants import get_hermes_home
+    stack, _, child_home = _routed_child(tree, granted)
+    with stack:
+        assert Path(get_hermes_home()).resolve() == child_home.resolve()
+        targets = [tree["skills"] / "routed" / "SKILL.md", tree["skill_md"], tree["created"] / "r" / "SKILL.md",
+                   tree["external"] / "ext" / "SKILL.md", child_home / "skills" / "own" / "SKILL.md",
+                   tree["root"] / "child-external" / "x" / "SKILL.md", tree["root"] / "child-created" / "y.md"]
+        before = _snapshot(tree["root"])
+        outs = {str(t): _write(t, "routed\n") for t in targets}
+        project = _write(tree["project"] / "routed.md", "ok\n")
+    assert all("error" in o and "skill_manage" in o["error"] for o in outs.values()), outs
+    assert not (tree["created"] / "r").exists() and not (tree["root"] / "child-external" / "x").exists()
+    assert "error" not in project, project
+    after = _snapshot(tree["root"])
+    after.pop(str(Path("project") / "routed.md"))
+    assert after == before
+    # The parent, back in its own home, still edits its skills and project.
+    assert "error" not in _write(tree["skills"] / "parent-after" / "SKILL.md")
+
+
+def test_a_grandchild_on_another_route_keeps_every_ancestor_root(tree):
+    """Nesting: a child built inside a routed child inherits the parent's roots and the routed child's roots."""
+    from agent.delegation_context import delegated_child_context
+    from agent.subagents.routes import child_profile_scope
+    from agent.subagents.skill_writes import child_skill_writes, grant_skill_writes
+
+    stack, child, child_home = _routed_child(tree)
+    with stack:
+        gc_home = tree["root"] / "grandchild-profile"
+        (gc_home / "skills").mkdir(parents=True)
+        grand = type(child)()
+        grant_skill_writes(grand, child, False)
+        grand._delegate_profile_home = gc_home
+        with child_profile_scope(grand), delegated_child_context("grandchild"), child_skill_writes(grand):
+            outs = [_write(p) for p in (tree["skills"] / "g" / "SKILL.md", tree["external"] / "g.md",
+                                        child_home / "skills" / "g.md", tree["root"] / "child-external" / "g.md",
+                                        gc_home / "skills" / "g.md")]
+            project = _write(tree["project"] / "grand.md", "ok\n")
+    assert all("error" in o and "skill_manage" in o["error"] for o in outs), outs
+    assert "error" not in project, project

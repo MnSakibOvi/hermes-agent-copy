@@ -18,12 +18,16 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_constants import (
-    display_hermes_home, get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override,
+    get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override,
     set_hermes_home_override,
 )
 
 from agent.cache_bounds import publish_lru
 from agent.model_metadata import CHARS_PER_TOKEN
+from agent.prompt_builder.skill_index import (
+    _DENSE_INDEX_FORMATS, _render_dense_skills_index, _render_skills_index, _skill_passes_project_filters,
+    parse_project_skill_config as _parse_project_skill_config,
+)
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.skill_utils import (
     can_read_skills,
@@ -371,14 +375,14 @@ KANBAN_GUIDANCE = (
 
 TOOL_USE_ENFORCEMENT_GUIDANCE = (
     "# Tool-use enforcement\n"
-    "You MUST use your tools to take action — do not describe what you would do "
-    "or plan to do without actually doing it. When you say you will perform an "
-    "action, you MUST immediately make the corresponding tool call in the same "
-    "response. Never end your turn with a promise of future action — execute it now.\n"
-    "Keep working until the task is actually complete. If you have tools available that "
-    "can accomplish the task, use them instead of telling the user what you would do.\n"
-    "Every response should either (a) contain tool calls that make progress, or "
-    "(b) deliver a final result to the user."
+    "You MUST use your tools to take action — do not describe what you would do or plan to do without actually doing "
+    "it. When you say you will perform an action (e.g. 'I will run the tests', 'Let me check the file', 'I will create "
+    "the project'), you MUST immediately make the corresponding tool call in the same response. Never end your turn "
+    "with a promise of future action — execute it now.\n"
+    "Keep working until the task is actually complete. Do not stop with a summary of what you plan to do next time. If "
+    "you have tools available that can accomplish the task, use them instead of telling the user what you would do.\n"
+    "Every response should either (a) contain tool calls that make progress, or (b) deliver a final result to the "
+    "user. Responses that only describe intentions without acting are not acceptable."
 )
 
 COST_AWARENESS_GUIDANCE = (
@@ -1154,14 +1158,14 @@ def _read_snapshot(path: Path) -> Optional[dict]:
         import msgpack
         with open(path, "rb") as f:
             return msgpack.unpackb(f.read(), raw=False)
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError):
         pass
     # JSON fallback for legacy snapshots
     json_path = _skills_prompt_snapshot_path_json()
     if json_path.exists():
         try:
-            return json.loads(json_path.read_text(encoding="utf-8"))
-        except Exception:
+            return json.loads(json_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
             pass
     return None
 
@@ -1287,8 +1291,8 @@ def _write_skills_snapshot(
     }
     try:
         _write_snapshot(_skills_prompt_snapshot_path(), payload)
-    except Exception as e:
-        logger.debug("Could not write skills prompt snapshot: %s", e)
+    except (OSError, ValueError, TypeError, ImportError) as e:
+        logger.debug("Could not write skills prompt snapshot: %s", e, exc_info=True)
 
 
 def _build_snapshot_entry(
@@ -1446,62 +1450,6 @@ def _current_session_platform_hint() -> str:
         return ""
 
 
-def _skill_passes_project_filters(
-    name: str,
-    category: str,
-    include_set: "set[str] | None" = None,
-    exclude_set: "set[str] | None" = None,
-    cats_include_set: "set[str] | None" = None,
-    cats_exclude_set: "set[str] | None" = None,
-    alt_name: "str | None" = None,
-) -> bool:
-    """Check whether a skill should appear given project-scoped filter sets.
-
-    Positive filters (include_set / cats_include_set) use OR semantics:
-    a skill passes if its name, alt_name, or category (including prefix
-    matches) appears in include_set, OR its category matches
-    cats_include_set.  If neither positive set is provided, everything
-    passes by default.
-
-    Negative filters (exclude_set / cats_exclude_set) use OR semantics:
-    a skill is removed if its name, alt_name, or category (including
-    prefix matches) appears in exclude_set, OR its category matches
-    cats_exclude_set.
-    """
-    name_lower = name.lower()
-    alt_lower = alt_name.lower() if alt_name else None
-    cat_lower = category.lower()
-    has_positive = bool(include_set or cats_include_set)
-    if has_positive:
-        matched = False
-        if include_set:
-            if name_lower in include_set or cat_lower in include_set or (alt_lower and alt_lower in include_set):
-                matched = True
-            else:
-                cat_parts = cat_lower.split("/")
-                if any("/".join(cat_parts[:i]) in include_set for i in range(1, len(cat_parts) + 1)):
-                    matched = True
-        if cats_include_set and not matched:
-            cat_parts = cat_lower.split("/")
-            if any("/".join(cat_parts[:i]) in cats_include_set for i in range(1, len(cat_parts) + 1)):
-                matched = True
-        if not matched:
-            return False
-    if exclude_set:
-        if name_lower in exclude_set or cat_lower in exclude_set:
-            return False
-        if alt_lower and alt_lower in exclude_set:
-            return False
-        cat_parts = cat_lower.split("/")
-        if any("/".join(cat_parts[:i]) in exclude_set for i in range(1, len(cat_parts) + 1)):
-            return False
-    if cats_exclude_set:
-        cat_parts = cat_lower.split("/")
-        if any("/".join(cat_parts[:i]) in cats_exclude_set for i in range(1, len(cat_parts) + 1)):
-            return False
-    return True
-
-
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, skills_dir_override: Path | None = None,
@@ -1571,7 +1519,7 @@ def _read_category_descriptions(root: Path, log_fmt: str) -> dict[str, str]:
             if cat_desc:
                 rel = desc_file.relative_to(root)
                 found["/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "general"] = str(cat_desc).strip().strip("'\"")
-        except Exception as e:
+        except (OSError, UnicodeError, ValueError, TypeError) as e:
             logger.debug(log_fmt, desc_file, e)
     return found
 
@@ -1613,316 +1561,15 @@ def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict
         skills_by_category.setdefault(category, []).append((load_name, desc))
 
 
-# Everything str.splitlines() ends a line on. An index row is one physical line (the turn-delta
-# parser reads rows by line), so a description's line breaks render as spaces; tabs/NBSP stay.
-_ROW_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
-
-
-def _render_skills_index(
-    skills_by_category: dict[str, list[tuple[str, str]]],
-    compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
-) -> str:
-    """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
-    sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
-    if not skills_by_category:
-        return ""
-    # Demoted categories collapse to one names-only line. NEVER drop entries — agent-created skills are the
-    # model's project memory and it won't rediscover them via skills_list. Nested categories follow their parent.
-    demoted = frozenset(cat for cat in skills_by_category if cat.split("/", 1)[0] in (compact_categories or frozenset()))
-    hidden_note = (
-        "\n(Categories marked [names only] are outside the current coding "
-        "context, so their descriptions are omitted — the skills work "
-        "normally and load with skill_view(name) as usual.)"
-    ) if demoted else ""
-    if unloadable:
-        hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
-                        "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
-                        "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
-    index_lines = []
-    for category in sorted(skills_by_category):
-        entries = skills_by_category[category]
-        if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(sorted({n for n, _ in entries}))}")
-            continue
-        rows: dict[str, str] = {}
-        for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(name, _ROW_BREAK_RE.sub(" ", desc))
-        # A one-skill category is a single top-level row: its header would only repeat what the row
-        # says (a skill at the top of the tree is its own category, so the name printed twice).
-        indent = "  " if len(rows) == 1 else "    "
-        if len(rows) > 1:
-            index_lines.append(f"  {category}:")
-        index_lines.extend(f"{indent}- {name}: {desc}" if desc else f"{indent}- {name}" for name, desc in rows.items())
-    from agent.oneshot_footprint import ONESHOT_SKILLS_LOAD_GUIDANCE, is_single_query_session
-    if is_single_query_session():
-        return (
-            ONESHOT_SKILLS_LOAD_GUIDANCE
-            + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
-            + hidden_note
-        )
-    return (
-        "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
-        "\n"
-        "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
-        + hidden_note
-    )
-
-
-_DENSE_INDEX_FORMATS = frozenset({"compact", "lazy", "tree", "keywords"})
-
-
-def _render_dense_skills_index(
-    skills_by_category: dict[str, list[tuple[str, str]]], index_format: str,
-    skill_tags: dict[str, list[str]], category_descriptions: dict[str, str],
-    compact_categories: frozenset[str] | None,
-) -> str:
-    """The project's configured dense ``index_format``: the same skills the full index lists, with its
-    prose (and, except in ``compact``, its descriptions) dropped. Demoted categories keep every name —
-    the model rediscovers skills through this index, not through skills_list."""
-    rows: dict[str, dict[str, str]] = {}
-    for category, entries in skills_by_category.items():
-        for name, desc in sorted(entries, key=lambda x: x[0]):  # stable: first entry per name wins
-            rows.setdefault(category, {}).setdefault(name, desc)
-    skills_root = f"{display_hermes_home()}/skills"
-    if index_format == "keywords":
-        lines_out = [
-            f"[Skills]|root: {skills_root}",
-            "|IMPORTANT: Load with skill_view(name) when a skill matches. "
-            "Stow after use (skill_manage action=stow). Patch if outdated.",
-        ]
-        for category in sorted(rows):
-            parts = [f"{name}:{','.join(skill_tags[name][:3])}" if skill_tags.get(name) else name  # 3 tags max
-                     for name in rows[category]]
-            lines_out.append(f"|{category}:{{{'|'.join(parts)}}}")
-        return "\n".join(lines_out) + "\n"
-    if index_format == "tree":
-        return "\n".join([
-            f"[Skills]|root: {skills_root}",
-            "|IMPORTANT: Load with skill_view(name) when a skill matches. "
-            "Stow after use (skill_manage action=stow). Patch if outdated.",
-            *(f"|{category}:{{{','.join(rows[category])}}}" for category in sorted(rows)),
-        ]) + "\n"
-    if index_format == "lazy":
-        joined = "\n".join(f"  {category}: {', '.join(rows[category])}" for category in sorted(rows))
-        return (
-            "## Skills (mandatory)\n"
-            "Name-only index. Load with skill_view(name) to see full instructions. "
-            "After using a skill, call skill_manage(action='stow', name='<skill>'). "
-            "If a skill has issues, fix it with skill_manage(action='patch').\n"
-            "\n"
-            "<available_skills>\n"
-            + joined + "\n"
-            "</available_skills>\n"
-            "\n"
-            "Only proceed without loading a skill if genuinely none are relevant to the task."
-        )
-    demoted = frozenset(cat for cat in rows if cat.split("/", 1)[0] in (compact_categories or frozenset()))
-    index_lines = []
-    for category in sorted(rows):
-        if category in demoted:
-            index_lines.append(f"  {category} [names only]: {', '.join(rows[category])}")
-            continue
-        cat_desc = category_descriptions.get(category, "")
-        index_lines.append(f"  {category}:{cat_desc}" if cat_desc else f"  {category}:")
-        for name, desc in rows[category].items():
-            index_lines.append(f"    {name}:{desc[:120] + '...' if len(desc) > 120 else desc}")
-    return (
-        "## Skills (mandatory)\n"
-        "Compressed skill index. Load with skill_view(name) when a skill matches your task.\n"
-        "After using a skill, call skill_manage(action='stow', name='<skill>') to mark it\n"
-        "for compression. Skills contain specialized knowledge — load even for basic tasks.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "\n"
-        "<available_skills>\n"
-        + "\n".join(index_lines) + "\n"
-        "</available_skills>\n"
-        "\n"
-        "Only proceed without loading a skill if genuinely none are relevant to the task."
-    )
-
-
 def _oneshot_prompt_variant() -> bool:
     from agent.oneshot_footprint import is_single_query_session
     return is_single_query_session()
 
 
 
-# =========================================================================
-# Project-scoped skill configuration from context files
-# =========================================================================
-
-def parse_project_skill_config(cwd: "str | None" = None, text: "str | None" = None) -> dict:
-    """Extract skills.include / skills.exclude / skills.categories from context files.
-
-    Reads .hermes.md / AGENTS.md / CLAUDE.md (first found wins) and looks for
-    skill directives. Falls back to config.yaml ``skills.project`` section.
-
-    If *text* is provided (pre-loaded context file content), skips file I/O.
-    Use this when the caller already read the file (e.g. build_context_files_prompt)
-    to avoid redundant disk reads.
-
-    Returns dict with optional keys: include, exclude, categories_include,
-    categories_exclude, index_format. All values are lists of strings.
-
-    Supported formats in context files:
-      skills.include: [skill1, skill2]
-      skills.exclude: [cat1, cat2]
-      skills.categories.include: [software-development, github]
-      skills.categories.exclude: [gaming, smart-home]
-      skills.index_format: compact
-    """
-    result: dict = {}
-    cwd_path = Path(cwd).resolve() if cwd else Path.cwd()
-
-    # Try context files first
-    context_path = None  # may be referenced in exception handler below
-    if text is not None:
-        lines = text.splitlines()
-    else:
-        hermes_md = _find_hermes_md(cwd_path)
-        context_path = hermes_md
-        if not context_path:
-            for name in ["AGENTS.md", "agents.md", "CLAUDE.md", "claude.md"]:
-                candidate = cwd_path / name
-                if candidate.exists():
-                    context_path = candidate
-                    break
-
-        if context_path:
-            try:
-                text = context_path.read_text(encoding="utf-8")
-                lines = text.splitlines()
-            except Exception as e:
-                logger.debug("Failed to read skill config from %s: %s", context_path, e)
-                lines = []
-        else:
-            lines = []
-
-    if lines:
-        try:
-            # Track code-fence state to skip documentation examples
-            in_fence = False
-            i = 0
-            while i < len(lines):
-                line = lines[i].strip()
-                # Skip code-fenced content
-                if line.startswith("```"):
-                    in_fence = not in_fence
-                    i += 1
-                    continue
-                if in_fence:
-                    i += 1
-                    continue
-
-                # Inline bracket format: skills.include: [a, b]
-                for key, result_key in [
-                    ("include", "include"),
-                    ("exclude", "exclude"),
-                ]:
-                    m = re.match(rf'skills?\.{key}:\s*\[(.+?)\]', line, re.IGNORECASE)
-                    if m:
-                        items = [s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()]
-                        if items:
-                            if result_key in result:
-                                result[result_key].extend(items)
-                            else:
-                                result[result_key] = items
-                        break
-                else:
-                    for key, result_key in [
-                        ("categories.include", "categories_include"),
-                        ("categories.exclude", "categories_exclude"),
-                    ]:
-                        m = re.match(rf'skills?\.{key}:\s*\[(.+?)\]', line, re.IGNORECASE)
-                        if m:
-                            items = [s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()]
-                            if items:
-                                if result_key in result:
-                                    result[result_key].extend(items)
-                                else:
-                                    result[result_key] = items
-                            break
-                    else:
-                        # Check for index_format
-                        m = re.match(r'skills?\.index_format:\s*(\S+)', line, re.IGNORECASE)
-                        if m:
-                            fmt_val = m.group(1).strip().strip("'\"")
-                            if fmt_val in ("compact", "full", "lazy", "tree", "keywords"):
-                                result["index_format"] = fmt_val
-                            else:
-                                logger.warning("Unknown skills.index_format '%s' — using 'full'", fmt_val)
-
-                        # Check for YAML list start: "skills.include:" followed by "- item" lines
-                        for key, result_key in [
-                            ("include", "include"),
-                            ("exclude", "exclude"),
-                            ("categories.include", "categories_include"),
-                            ("categories.exclude", "categories_exclude"),
-                        ]:
-                            m = re.match(rf'skills?\.{key}:\s*$', line, re.IGNORECASE)
-                            if m:
-                                items = []
-                                j = i + 1
-                                while j < len(lines):
-                                    next_line = lines[j].strip()
-                                    list_m = re.match(r'\s*-\s+(.+?)\s*$', next_line)
-                                    if list_m:
-                                        item = list_m.group(1).strip().strip("'\"")
-                                        if item:
-                                            items.append(item)
-                                        j += 1
-                                    elif not next_line:
-                                        j += 1
-                                    else:
-                                        break
-                                if items:
-                                    if result_key in result:
-                                        result[result_key].extend(items)
-                                    else:
-                                        result[result_key] = items
-                                i = j - 1  # Skip processed YAML lines
-                                break
-                i += 1
-        except Exception as e:
-            logger.debug("Failed to parse skill config from %s: %s", context_path or '<preloaded>', e)
-
-    # Merge config.yaml as base, then overlay context file values
-    try:
-        from hermes_cli.config import load_config
-        cfg = load_config() or {}
-        project_cfg = cfg.get("skills", {}).get("project", {})
-        if isinstance(project_cfg, dict):
-            for key in ("include", "exclude", "categories_include", "categories_exclude"):
-                val = project_cfg.get(key)
-                if isinstance(val, list) and val:
-                    result.setdefault(key, []).extend([str(v) for v in val])
-            fmt = project_cfg.get("index_format")
-            if fmt and isinstance(fmt, str):
-                if fmt in ("compact", "full", "lazy", "tree", "keywords"):
-                    result.setdefault("index_format", fmt)
-                else:
-                    logger.warning("Unknown skills.project.index_format '%s' in config.yaml — using 'full'", fmt)
-    except Exception:
-        pass
-
-    return result
+def parse_project_skill_config(cwd: str | None = None, text: str | None = None) -> dict:
+    """Extract project skill filters from trusted context files and config.yaml."""
+    return _parse_project_skill_config(cwd, text, find_hermes_md=_find_hermes_md)
 
 
 def _build_skills_system_prompt_inner(
@@ -2089,8 +1736,6 @@ def _truncate_content(
 def _omitted_headings(content: str, start: int, end: int, limit: int = 15) -> list:
     """Markdown headings whose line starts inside ``content[start:end]``, so a truncation marker tells
     the agent what it lost; ``#`` lines inside fenced code blocks are comments, not headings."""
-    import re
-
     headings, offset, fenced = [], 0, False
     for line in content.splitlines(keepends=True):
         stripped = line.strip()

@@ -345,7 +345,8 @@ def _skills_prompt(agent: Any) -> str:
     try:
         _cwd = resolve_context_cwd()
         project_cfg = parse_project_skill_config(cwd=str(_cwd) if _cwd else None)
-    except Exception:
+    except (OSError, ValueError, TypeError) as exc:
+        logger.debug("Project skill config unavailable: %s", exc)
         project_cfg = {}
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent),
@@ -354,7 +355,7 @@ def _skills_prompt(agent: Any) -> str:
                                          skill_exclude=project_cfg.get("exclude"),
                                          categories_include=project_cfg.get("categories_include"),
                                          categories_exclude=project_cfg.get("categories_exclude"),
-                                         index_format=project_cfg.get("index_format", "keywords"))
+                                         index_format=project_cfg.get("index_format", "full"))
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
@@ -643,8 +644,8 @@ def _guidance_parts(agent: Any) -> list[str]:
             ) if getattr(agent, flag, True)
         ]
     parts.append(_tool_guidance_block(agent))  # None/empty entries are dropped by _join_tier
-    # Cost awareness — injected for all sessions since output tokens dominate cost.
-    parts.append(COST_AWARENESS_GUIDANCE)
+    if getattr(agent, "_cost_awareness", False):
+        parts.append(COST_AWARENESS_GUIDANCE)
     if not agent.valid_tool_names:
         return parts
     # Steering only lands inside tool results, so only reachable with tools. A one-shot has nobody to

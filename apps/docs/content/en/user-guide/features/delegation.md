@@ -401,15 +401,24 @@ Certain tools are blocked for subagents even when the parent has them:
 - `send_message` — no cross-platform side effects
 - `cronjob_manage` — no scheduling more work in the parent's name
 - `desktop_project` — no changing the parent session's working directory
-- `skill_manage` — no creating, editing or deleting skills. Children keep `skills_list` and `skill_view`, so they can read and follow skills. A child that wants a skill changed says so in its result and the parent applies it.
+- `skill_manage` — by default (`delegation.skill_writes: review`, below) no creating, editing or deleting skills. Children keep `skills_list` and `skill_view`, so they can read and follow skills. A child that wants a skill changed says so in its result and the parent applies it.
 
 Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work.
 
 ### Skill writes from subagents
 
-`skill_manage` is removed from every child's tool list, whether the parent has the `skills` toolset, a bundle such as `hermes-cli`, or every tool. Calls are refused at dispatch too, so a child cannot reach it through the flat or `operations` shape, `execute_code` or a stale tool list. The refusal comes before any staging, so nothing waits in `skills.write_approval` for a refused call. A child's skills index tells it to report skill fixes in its final response instead of patching them; the parent's prompt is unchanged.
+`delegation.skill_writes` in the profile's config decides what a subagent may do with skills:
 
-Python code that calls `agent.subagents.spawn.delegate_task` directly can grant skill writes to chosen tasks with `skill_write_grants`: a list with one `True`/`False` per task (default: none). The grant is refused unless the caller is a top-level agent that holds `skill_manage`, and for a task routed to another profile. The model-facing `delegate_task` tool has no such field. A grant never adds a tool. It only keeps `skill_manage` when the child would otherwise have it. A route whose `toolsets` cap leaves it out (for example `["file"]`) produces a child without `skill_manage`, grant or not. A cap of exactly `["skill_writes"]` gives `skill_manage` alone, and it passes the route check only for a granted task. Every call is re-checked: it is refused unless the child and the parent that granted it both still hold `skill_manage`, directly or deferred behind `tool_call`. A grant applies only to that child: its own subagents are denied, and a child resumed with `action: "continue"` or restarted after an interruption runs without it. A granted child still meets skill locks, `skills.write_approval` staging and the skill content scan.
+```yaml
+delegation:
+  skill_writes: review   # review (default) | approval | inherit
+```
+
+- `review` (default, and any unrecognized value): `skill_manage` is removed from the subagent's tool list, whether the parent has the `skills` toolset, a bundle such as `hermes-cli`, or every tool, and refused at dispatch (flat or `operations` shape, `execute_code`, a stale tool list) before any staging. The subagent reads skills with `skills_list` and `skill_view`, and its skills index tells it to report skill fixes in its final response for the parent to apply.
+- `approval`: the subagent keeps `skill_manage`, but every edit is saved as a pending file for human review, even when `skills.write_approval` is off; the skill itself is unchanged. In an interactive Hermes session, `/skills pending` lists pending edits and `/skills approve <id>` applies one. A malformed call, or an edit that cannot be saved as a pending file, is refused.
+- `inherit`: normal `skill_manage`, with skill locks, `skills.write_approval` and the skill content scan. When `skills.write_approval` is on, the edit is queued the same way and refused if it cannot be.
+
+The model-facing `delegate_task` tool cannot change this. A mode other than `review` applies only while the subagent and every agent above it, up to the top-level session, still hold `skill_manage` (directly or deferred behind `tool_call`); this is re-checked at spawn and on every call, so if the top-level session loses it, its subagents and their subagents can neither write nor queue; a route `toolsets` cap that leaves it out (for example `["file"]`) leaves the subagent without it. A subagent's own subagents never get a wider mode than it has. A task routed to another profile, and a subagent resumed with `action: "continue"` or restarted after an interruption, run in `review`.
 
 `write_file` and `patch` refuse a child's writes into a skills directory, including a granted child's: the profile's `skills/`, `skills.create_dir` (even before it exists) and every `skills.external_dirs` entry. This covers new files, overwrites, V4A add/update/delete and both ends of a move, after resolving `..`, links and, on Windows, case and trailing dots. A child's skill changes therefore always go through `skill_manage`. Writes to ordinary project files are unaffected, and so are the parent's file tools.
 

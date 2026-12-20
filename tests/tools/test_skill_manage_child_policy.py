@@ -47,7 +47,7 @@ class _Agent:
         self.valid_tool_names, self.enabled_toolsets, self.disabled_toolsets = set(names), enabled, list(disabled)
 
 
-def _child(granted=False, session="child-session", child=None, parent=None):
+def _child(granted=False, session="child-session", child=None, parent=None, mode=None):
     """The context a delegated child's tools run in, as child_run enters it. The child carries what
     _build_child_agent stamps: its grant and a weak reference to the parent that granted it."""
     import weakref
@@ -58,7 +58,9 @@ def _child(granted=False, session="child-session", child=None, parent=None):
 
     parent = parent or _Agent()
     child = child or _Agent()
-    child._delegate_skill_writes = granted
+    # delegation.skill_writes as _build_child_agent stamps it; ``granted=True`` is the inherit mode.
+    child._delegate_skill_writes_mode = mode or ("inherit" if granted is True else "review")
+    child._delegate_skill_writes = granted if mode is None else mode in ("approval", "inherit")
     child._delegate_skill_grantor = weakref.ref(parent)
     stack = ExitStack()
     stack.callback(lambda keep=(parent, child): None)  # the run holds both agents alive
@@ -260,8 +262,207 @@ def test_an_ungranted_childs_write_is_refused_before_anything_is_staged(skills):
 def test_a_granted_child_without_skill_manage_stages_nothing(skills):
     from approval import write_approval as wa
 
-    root, cfg = skills
+    _, cfg = skills
     cfg["skills"]["write_approval"] = True
     with _child(granted=True, child=_Agent({"read_file", "write_file"})):
         assert _dispatch(_batch())["success"] is False
     assert wa.pending_count(wa.SKILLS) == 0
+
+
+# --- delegation.skill_writes: approval --------------------------------------------------------------------------
+
+def _pending(home):
+    d = Path(home) / "pending" / "skills"
+    return sorted(d.glob("*.json")) if d.is_dir() else []
+
+
+@pytest.mark.parametrize("args", [_create(), _batch()], ids=["flat", "batch"])
+def test_an_approval_child_queues_for_review_even_with_global_approval_off(skills, args):
+    root, cfg = skills
+    assert cfg["skills"]["write_approval"] is False
+    with _child(mode="approval"):
+        out = _dispatch(args)
+    assert out["success"] is True and out["staged"] is True, out
+    assert "human review" in out["message"] and "Not applied" in out["message"]
+    assert not (root / "test-skill").exists()  # staged, not on disk
+    records = _pending(root.parent)
+    assert [json.loads(r.read_text())["id"] for r in records] == [out["pending_id"]]
+
+
+def test_an_approval_child_edit_of_an_existing_skill_stays_off_disk(skills):
+    root, _ = skills
+    assert _dispatch(_create())["success"] is True
+    before = (root / "test-skill" / "SKILL.md").read_bytes()
+    with _child(mode="approval"):
+        out = _dispatch({"action": "patch", "name": "test-skill", "old_string": "Do the thing.",
+                         "new_string": "Changed."})
+        viewed = json.loads(registry.dispatch("skill_view", {"name": "test-skill"}))
+    assert out["staged"] is True and viewed["success"] is True
+    assert (root / "test-skill" / "SKILL.md").read_bytes() == before
+    assert json.loads(_pending(root.parent)[0].read_text())["payload"]["new_string"] == "Changed."
+
+
+def test_an_approval_child_fails_closed_when_the_queue_cannot_be_written(skills, monkeypatch):
+    from approval import write_approval as wa
+
+    root, _ = skills
+    monkeypatch.setattr(wa, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with _child(mode="approval"):
+        out = _dispatch(_create())
+    assert out["success"] is False and "not saved" in out["error"]
+    assert not (root / "test-skill").exists() and not _pending(root.parent)
+
+
+def test_an_approval_child_loses_it_when_the_parent_drops_skill_manage(skills):
+    root, _ = skills
+    with _child(mode="approval", parent=_Agent(names={"skills_list", "skill_view"})):
+        out = _dispatch(_create())
+    assert out["success"] is False and not _pending(root.parent) and not (root / "test-skill").exists()
+
+
+@pytest.mark.parametrize("mode", ["approval", "inherit"])
+def test_a_grandchild_never_inherits_its_parent_childs_mode(skills, mode):
+    root, _ = skills
+    with _child(mode=mode):
+        with _child(session="grandchild-session"):
+            assert _dispatch(_create("from-grandchild"))["success"] is False
+    assert not (root / "from-grandchild").exists() and not _pending(root.parent)
+
+
+def test_an_inherit_child_still_meets_global_write_approval(skills):
+    root, cfg = skills
+    cfg["skills"]["write_approval"] = True
+    with _child(mode="inherit"):
+        out = _dispatch(_create())
+    assert out.get("staged") is True and not (root / "test-skill").exists()
+
+
+@pytest.mark.parametrize("raw,expected", [(None, "review"), ("", "review"), ("APPROVAL", "approval"),
+                                          (" inherit ", "inherit"), ("yes", "review"), (True, "review"),
+                                          ("grant", "review")])
+def test_the_mode_setting_normalizes_to_review(raw, expected):
+    from agent.subagents.skill_writes import normalize_skill_writes_mode
+    assert normalize_skill_writes_mode(raw) == expected
+
+
+# --- the whole grantor chain, re-checked at every call ----------------------------------------------------------
+
+def _link(mode, grantor):
+    """A delegated agent between the root and the calling child, stamped as _build_child_agent stamps it."""
+    import weakref
+    a = _Agent()
+    a._delegate_depth = 1
+    a._delegate_skill_writes_mode, a._delegate_skill_writes = mode, mode != "review"
+    a._delegate_skill_grantor = weakref.ref(grantor)
+    return a
+
+
+@pytest.mark.parametrize("mid,leaf,expect", [("inherit", "inherit", "written"), ("inherit", "approval", "staged"),
+                                             ("approval", "inherit", "staged")])
+def test_a_live_chain_gives_the_narrowest_mode_along_it(skills, mid, leaf, expect):
+    root, _ = skills
+    top = _Agent()
+    middle = _link(mid, top)
+    with _child(mode=leaf, parent=middle):
+        out = _dispatch(_create())
+    assert out["success"] is True
+    assert (root / "test-skill").exists() is (expect == "written")
+    assert bool(out.get("staged")) is (expect == "staged") and len(_pending(root.parent)) == (expect == "staged")
+
+
+@pytest.mark.parametrize("leaf", ["approval", "inherit"])
+def test_when_the_root_loses_skill_manage_a_grandchild_can_neither_write_nor_queue(skills, leaf):
+    root, _ = skills
+    top = _Agent()
+    middle = _link("inherit", top)
+    with _child(mode=leaf, parent=middle):
+        top.valid_tool_names.discard("skill_manage")  # the root's scope narrows mid-run
+        flat, batch = _dispatch(_create()), _dispatch(_batch("other-skill"))
+    assert flat["success"] is False and batch["success"] is False
+    assert not (root / "test-skill").exists() and not (root / "other-skill").exists() and not _pending(root.parent)
+
+
+def test_a_new_grandchild_of_a_root_without_skill_manage_gets_review():
+    from agent.subagents.skill_writes import configured_skill_writes_mode
+
+    top = _Agent()
+    middle = _link("inherit", top)
+    assert configured_skill_writes_mode({"skill_writes": "inherit"}, middle) == "inherit"
+    top.valid_tool_names.discard("skill_manage")
+    assert configured_skill_writes_mode({"skill_writes": "inherit"}, middle) == "review"
+
+
+@pytest.mark.parametrize("break_chain", ["dead", "cycle", "unstamped"])
+def test_a_broken_chain_fails_closed(skills, break_chain):
+    import gc
+    import weakref
+
+    root, _ = skills
+    if break_chain == "dead":
+        middle = _link("inherit", _Agent())
+        gc.collect()  # its only grantor is gone
+    elif break_chain == "cycle":
+        a, b = _link("inherit", _Agent()), _link("inherit", _Agent())
+        a._delegate_skill_grantor, b._delegate_skill_grantor = weakref.ref(b), weakref.ref(a)
+        middle = a
+    else:
+        middle = _Agent()
+        middle._delegate_depth = 1  # a delegated agent with no stamp carries no grant
+    with _child(mode="approval", parent=middle):
+        out = _dispatch(_create())
+    assert out["success"] is False and not _pending(root.parent) and not (root / "test-skill").exists()
+
+
+# --- inherit under skills.write_approval: the same checked staging --------------------------------------------
+
+def test_an_inherit_child_fails_closed_when_the_global_queue_cannot_be_written(skills, monkeypatch):
+    from approval import write_approval as wa
+
+    root, cfg = skills
+    cfg["skills"]["write_approval"] = True
+    monkeypatch.setattr(wa, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with _child(mode="inherit"):
+        flat, batch = _dispatch(_create()), _dispatch(_batch("other-skill"))
+    assert flat["success"] is False and batch["success"] is False and "not saved" in flat["error"]
+    assert not (root / "test-skill").exists() and not (root / "other-skill").exists() and not _pending(root.parent)
+
+
+@pytest.mark.parametrize("mode", ["approval", "inherit"])
+def test_a_childs_write_is_refused_when_the_approval_module_cannot_load(skills, monkeypatch, mode):
+    import builtins
+
+    root, _ = skills
+    real_import = builtins.__import__
+
+    def no_approval(name, *a, **k):
+        if name == "approval" or name.startswith("approval."):
+            raise ImportError("synthetic")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_approval)
+    with _child(mode=mode):
+        out = _dispatch(_create())
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    assert out["success"] is False and not (root / "test-skill").exists()
+
+
+def test_the_parent_still_stages_silently_failing_writes_as_before(skills, monkeypatch):
+    """Outside a child the global gate is unchanged (its best-effort staging is not this change's concern)."""
+    from approval import write_approval as wa
+
+    root, cfg = skills
+    cfg["skills"]["write_approval"] = True
+    monkeypatch.setattr(wa, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    out = _dispatch(_create())
+    assert out["success"] is True and out["staged"] is True and not (root / "test-skill").exists()
+
+
+@pytest.mark.parametrize("args", [{"action": "create", "name": "test-skill"},
+                                  {"action": "create", "name": "Bad Name!", "content": VALID_SKILL_CONTENT},
+                                  {"action": "write_file", "name": "test-skill", "file_path": "references/a.md"}],
+                         ids=["no-content", "bad-name", "no-file-content"])
+def test_an_approval_childs_malformed_call_is_rejected_not_queued(skills, args):
+    root, _ = skills
+    with _child(mode="approval"):
+        out = _dispatch(args)
+    assert out["success"] is False and not _pending(root.parent)

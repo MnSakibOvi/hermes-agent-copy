@@ -53,7 +53,7 @@ from tools.delegate_tool_tasks import (
 )
 from agent.subagents.resumable import refused_start
 from agent.subagents.tuning import pin_child_service_tier
-from agent.subagents.skill_writes import grant_skill_writes, validate_skill_write_grants
+from agent.subagents.skill_writes import REVIEW, configured_skill_writes_mode, grant_skill_writes
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools, child_role,
 )
@@ -238,8 +238,8 @@ def _build_child_agent(
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
-    # Trusted caller's per-task grant (agent/subagents/skill_writes.py): only a real True keeps skill_manage.
-    skill_writes: bool = False,
+    # delegation.skill_writes mode for this child (agent/subagents/skill_writes.py); review drops skill_manage.
+    skill_writes: str = REVIEW,
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -269,14 +269,12 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    skill_writes = skill_writes is True
-    if skill_writes and profile_home is not None:
-        # The parent's skill_manage covers its own profile's skills, not the routed profile's.
-        raise ValueError("skill_write_grants: a task routed to another profile cannot be granted skill writes.")
+    if profile_home is not None:
+        skill_writes = REVIEW  # the parent's skill_manage covers its own profile's skills, not the routed profile's
     # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
     # already refused per task in resolve_task_routes (route_cap_error).
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
-        parent_agent, toolsets or route_toolsets, effective_role, skill_writes=skill_writes)
+        parent_agent, toolsets or route_toolsets, effective_role, skill_writes=skill_writes != REVIEW)
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
@@ -539,12 +537,12 @@ def _build_children(
     task_list: list[dict[str, Any]], task_schemas: list[Optional[dict[str, Any]]], routes: list[Any], *,
     top_role: str, max_iterations: int, parent_agent,
     live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
-    rebuild: Optional[list[dict[str, Any]]] = None, skill_writes: Optional[list[bool]] = None,
+    rebuild: Optional[list[dict[str, Any]]] = None, skill_writes: Optional[str] = None,
 ) -> tuple[list[tuple], Optional[str]]:
     """Build every child on the main thread (construction is not thread-safe), each on its task's route;
     ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure. ``rebuild`` (action='continue')
     gives per-task builder kwargs (toolsets, model, subagent_id, session_id) that replace the spawn defaults.
-    ``skill_writes`` is the trusted caller's validated per-task grant; a rebuild never carries one."""
+    ``skill_writes`` is the configured mode for a spawn; a rebuild always runs in review."""
     from agent.subagents.live_log import wrap_progress_callback
     from agent.subagents.output_schema import append_output_contract
     children = []
@@ -563,7 +561,7 @@ def _build_children(
                 **_route_overrides(route),
                 # A spawn inherits the parent's toolsets (narrowed by a route cap); a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {}),
-                   "skill_writes": bool(skill_writes and i < len(skill_writes) and skill_writes[i] is True)},
+                   "skill_writes": REVIEW if rebuild else (skill_writes or REVIEW)},
             )
             # Registered before any post-build setup: a failure below (a route report, a progress
             # tee, a resumed child's route write) must release child ``i`` too, not only 0..i-1.
@@ -605,10 +603,10 @@ def _build_children(
 
 
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
-                parent_agent: Any, skill_writes: Optional[list[bool]] = None) -> tuple[list[Any], Optional[str]]:
+                parent_agent: Any, skill_writes: bool = False) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
-    every task's route; otherwise the active delegation provider decides each one. ``skill_writes`` (the validated
-    per-task grants) lets a route's toolset cap be judged with the grant its child will be built with."""
+    every task's route; otherwise the active delegation provider decides each one. ``skill_writes`` (mode is not
+    review) lets a route's toolset cap be judged with the tools its child will be built with."""
     from agent.subagents.routes import resolve_task_routes, route_for_config
     if credentials_cfg is None:
         return resolve_task_routes(task_list, cfg, parent_agent, skill_writes=skill_writes)
@@ -644,14 +642,13 @@ def delegate_task(
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
     output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
     subagent_id: Optional[str] = None, message: Optional[str] = None, parent_agent=None,
-    credentials_cfg: Optional[dict[str, Any]] = None, skill_write_grants: Optional[list[bool]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
-    (per-task beats top-level; capability is depth-derived). ``skill_write_grants`` (trusted Python callers only;
-    the model-facing tool never forwards it) is one bool per task: True keeps ``skill_manage`` for that child,
-    which every child is otherwise denied (agent/subagents/skill_writes.py). Returns JSON with one results entry
-    per task, or a dispatch handle when running in the background."""
+    (per-task beats top-level; capability is depth-derived). A child's skill writes follow the profile setting
+    ``delegation.skill_writes`` (agent/subagents/skill_writes.py). Returns JSON with one results entry per task,
+    or a dispatch handle when running in the background."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.context import host_feature_refusal
@@ -659,10 +656,6 @@ def delegate_task(
         return tool_error(refusal)
 
     normalized_action = (action or "").strip().lower()
-    if skill_write_grants is not None and normalized_action not in ("", "spawn"):
-        # A continued or controlled child keeps no grant; a new one is given only at spawn.
-        return tool_error("skill_write_grants applies only to spawning new subagents; a continued subagent runs "
-                          "without skill writes.")
     if normalized_action == "continue":
         from agent.subagents.continuation import continue_subagent
         return continue_subagent(subagent_id, message, parent_agent, background=is_truthy_value(background, default=False))
@@ -703,8 +696,7 @@ def delegate_task(
         )
     max_children = _get_max_concurrent_children()
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
-    if not err:
-        grants, err = validate_skill_write_grants(skill_write_grants, len(task_list), parent_agent)
+    skill_writes = configured_skill_writes_mode(cfg, parent_agent)
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
@@ -714,7 +706,8 @@ def delegate_task(
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
         # delegation section, kept together with its fallback policy through child construction). Explicit-pin
         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
-        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent, skill_writes=grants)
+        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent,
+                                  skill_writes=skill_writes != REVIEW)
     if err:
         return tool_error(err)
     from agent.subagents.auto_resume import refuse_waiting_duplicates
@@ -759,7 +752,8 @@ def delegate_task(
 
     children, err = _build_children(
         task_list, task_schemas, routes, top_role=top_role, max_iterations=default_max_iter, parent_agent=parent_agent,
-        live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images, skill_writes=grants,
+        live_deleg_id=live_deleg_id, live_writers=live_writers, task_images=task_images,
+        skill_writes=skill_writes,
     )
     if err:
         return tool_error(err)

@@ -43,7 +43,7 @@ from tools.skill_manager_scan import (
 from tools.skills_guard import scan_skill, should_allow_install, format_scan_report
 from tools.skills_tool import _skills_dir
 from tools.skill_usage import _held_locks, skill_file_lock
-from agent.subagents.skill_writes import skill_writes_refusal
+from agent.subagents.skill_writes import APPROVAL, INHERIT, child_skill_writes_mode, skill_writes_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -706,19 +706,65 @@ def _run_write_gate(build_staging):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
     write_approval cannot be imported."""
+    # A delegated child re-reads its mode here: only inherit reaches the global gate, so a mode that changed after
+    # skill_manage's refusal check fails closed (refused, or staged for approval), never global-allow.
+    child_mode = child_skill_writes_mode()
+    if child_mode is not None and child_mode not in (APPROVAL, INHERIT):
+        return tool_error(skill_writes_refusal() or "skill_manage is not available to this subagent.", success=False)
     try:
         from approval import write_approval as wa
     except Exception:
+        if child_mode is not None:  # a subagent's write is never applied unchecked
+            logger.exception("write_approval unavailable; refusing a subagent's skill write")
+            return tool_error(_CHILD_STAGE_FAILED, success=False)
         return None  # fail open
+    if child_mode == APPROVAL:
+        return _stage_child_skill_write(wa, build_staging, "delegation.skill_writes: approval")
     decision = wa.evaluate_gate(wa.SKILLS)
     if decision.allow:
         return None
     if decision.blocked:
         return tool_error(decision.message, success=False)
+    if child_mode is not None:  # inherit under skills.write_approval: the same checked staging
+        return _stage_child_skill_write(wa, build_staging, "skills.write_approval is on")
     payload, gist = build_staging(wa)
     record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
     return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
                        "gist": gist, "message": decision.message}, ensure_ascii=False)
+
+
+_CHILD_STAGE_FAILED = ("Skill write not saved: it could not be queued for human review. "
+                       "Return the proposed change in your final summary.")
+
+
+def _stage_child_skill_write(wa, build_staging, reason):
+    """A delegated child's staged write (approval mode, or inherit under skills.write_approval): a write that
+    cannot be staged is refused, never applied (fails closed)."""
+    try:
+        payload, gist = build_staging(wa)
+        record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
+        if not wa._pending_path(wa.SKILLS, record["id"]).is_file():
+            raise OSError("pending record was not written")
+    except Exception:
+        logger.exception("Could not stage a subagent's skill write")
+        return tool_error(_CHILD_STAGE_FAILED, success=False)
+    return json.dumps({"success": True, "staged": True, "pending_id": record["id"], "gist": gist,
+                       "message": (f"Queued for human review as pending skill write {record['id']} ({reason}). "
+                                   "Not applied: the skill is unchanged; the edit waits in a pending file. In an "
+                                   "interactive Hermes session, /skills pending lists it and "
+                                   f"/skills approve {record['id']} applies it.")},
+                      ensure_ascii=False)
+
+
+def _flat_input_error(action, name, args):
+    """A flat call's shape or name error as a tool result, else None."""
+    if (shape_err := _op_shape_error(action, args)) is not None:
+        return tool_error(shape_err, success=False)
+    # Validate before the lock is keyed on the name, so a rejected name never touches .locks/
+    # (create takes a bare name; the other actions also accept ``category/name``).
+    if (name_err := _validate_name(name if action == "create" or not name else Path(name).name)) is not None:
+        return json.dumps(_err(name_err), ensure_ascii=False)
+    return None
 
 
 def _apply_skill_write_gate(action, name, **payload_kwargs):
@@ -839,14 +885,13 @@ def skill_manage(
     args = dict(content=content, category=category, file_path=file_path, file_content=file_content,
                 old_string=old_string, new_string=new_string, replace_all=replace_all,
                 absorbed_into=absorbed_into)
+    # A subagent's malformed call is rejected before it can be queued for review.
+    if child_skill_writes_mode() is not None and (input_err := _flat_input_error(action, name, args)) is not None:
+        return input_err
     if (gate_result := _apply_skill_write_gate(action, name, **args)) is not None:
         return gate_result
-    if (shape_err := _op_shape_error(action, args)) is not None:
-        return tool_error(shape_err, success=False)
-    # Validate before the lock is keyed on the name, so a rejected name never touches .locks/
-    # (create takes a bare name; the other actions also accept ``category/name``).
-    if (name_err := _validate_name(name if action == "create" or not name else Path(name).name)) is not None:
-        return json.dumps(_err(name_err), ensure_ascii=False)
+    if (input_err := _flat_input_error(action, name, args)) is not None:
+        return input_err
     # A mutation is read-modify-write even when its action eventually delegates
     # to a helper: guards, ledger capture, patch matching, validation, rollback,
     # and the atomic replacement all belong to the same ownership window.

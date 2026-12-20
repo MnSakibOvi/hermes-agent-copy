@@ -275,7 +275,7 @@ def _routed_child(tree, granted=False):
         enabled_toolsets, disabled_toolsets = None, []
 
     parent, child = _Agent(), _Agent()
-    grant_skill_writes(child, parent, granted)  # spawn stamps the child in the parent's scope
+    grant_skill_writes(child, parent, "inherit" if granted else "review")  # spawn stamps the child in the parent's scope
     child._delegate_profile_home = child_home
     stack = ExitStack()
     stack.callback(lambda keep=(parent, child): None)
@@ -320,7 +320,7 @@ def test_a_grandchild_on_another_route_keeps_every_ancestor_root(tree):
         gc_home = tree["root"] / "grandchild-profile"
         (gc_home / "skills").mkdir(parents=True)
         grand = type(child)()
-        grant_skill_writes(grand, child, False)
+        grant_skill_writes(grand, child, "review")
         grand._delegate_profile_home = gc_home
         with child_profile_scope(grand), delegated_child_context("grandchild"), child_skill_writes(grand):
             outs = [_write(p) for p in (tree["skills"] / "g" / "SKILL.md", tree["external"] / "g.md",

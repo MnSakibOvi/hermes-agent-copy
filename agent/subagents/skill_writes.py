@@ -1,27 +1,21 @@
-"""Skill writes from delegated children: denied unless the trusted caller granted that one task.
+"""Skill writes from delegated children, set by the trusted profile setting ``delegation.skill_writes``.
 
-A child keeps ``skills_list`` and ``skill_view`` and loses ``skill_manage``. Only a direct Python caller
-of :func:`agent.subagents.spawn.delegate_task` can grant a task skill writes (``skill_write_grants``):
-the model-facing ``delegate_task`` schema has no such field and its dispatchers never forward one.
+``review`` (the default; an unset or unrecognized value means review): a child keeps ``skills_list`` and
+``skill_view`` and loses ``skill_manage``; it recommends skill changes to its parent. ``approval``: the child keeps
+``skill_manage``, but every edit is staged in the pending skill-write queue for human review, even when
+``skills.write_approval`` is off; nothing reaches disk, and a write that cannot be staged is refused.
+``inherit``: normal ``skill_manage`` (locks, ``skills.write_approval``, the content scan and the other guards apply).
 
-The deny is enforced twice. The child's tool list drops ``skill_manage`` through the single-tool
-``skill_writes`` deny toolset (subtracted after composite expansion, so ``hermes-cli`` and every-tool
-parents lose it too), and ``skill_manage`` itself refuses any call made in a delegated child's context
-unless, at that moment, the child holds a grant AND both the child and the parent that granted it
-actually hold ``skill_manage`` (in ``tools[]`` or deferred behind ``tool_call`` within the session's scope).
-So a grant never outruns a route's toolset cap, a disabled toolset or a tool dropped mid-run, and the
-refusal holds for a call that reaches the handler some other way (a stale tools[] pin, ``execute_code``'s
-RPC, a direct registry dispatch). It is checked before any staging, lock or approval step.
+Only the config file sets the mode: the model-facing ``delegate_task`` has no field for it. A child gets a mode other
+than review only while both it and its parent hold ``skill_manage`` (route caps, disabled toolsets, deferred
+``tool_call`` scope), re-checked at every call. A nested child never gets more than its parent child's mode; a task
+routed to another profile, and a continued or rebuilt child, run in review.
 
-A grant is bound to the child it was given to: it is recorded for that child's delegation id when its
-turn starts, so a grandchild (its own delegation id) and a continued or rebuilt child (built without
-it) run denied. Locks, write approval, the content scan and the other skill_manage guards still apply.
-
-write_file and patch refuse every delegated child's writes into a skills directory, granted or not
-(tools/skill_lock.py), so skill changes from a child always pass through skill_manage. What this does not
-cover: ``terminal`` and ``execute_code`` run arbitrary commands and code, which can still write files,
-including skill files on disk; a process a child starts is governed by its own config. This is a
-tool-policy boundary, not a sandbox.
+The deny is enforced twice: the child's tool list drops ``skill_manage`` through the single-tool ``skill_writes``
+deny toolset, and ``skill_manage`` itself refuses a review-mode child's call however it reaches the handler.
+write_file and patch refuse every delegated child's writes into a skills directory, including the skill roots of the
+parents that built it, in every mode (tools/skill_lock.py). ``terminal`` and ``execute_code`` can still write files:
+this is a tool-policy boundary, not a sandbox.
 """
 
 from __future__ import annotations
@@ -33,29 +27,81 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
+from agent.delegation_context import current_delegation_id, is_delegated_child_context
+
 logger = logging.getLogger(__name__)
 
 SKILL_WRITE_TOOL = "skill_manage"
 SKILL_WRITE_DENY_TOOLSET = "skill_writes"  # tools/toolsets.py: exactly [skill_manage]
 
 
+REVIEW, APPROVAL, INHERIT = "review", "approval", "inherit"
+_MODES = (REVIEW, APPROVAL, INHERIT)  # ordered narrowest first
+
+
+def normalize_skill_writes_mode(value: Any) -> str:
+    """``delegation.skill_writes`` as a mode; anything unrecognized is ``review``."""
+    mode = value.strip().lower() if isinstance(value, str) else ""
+    return mode if mode in _MODES else REVIEW
+
+
+def narrower_mode(a: str, b: str) -> str:
+    return _MODES[min(_MODES.index(normalize_skill_writes_mode(a)), _MODES.index(normalize_skill_writes_mode(b)))]
+
+
+_MAX_CHAIN = 64  # deeper than any spawn depth; a longer grantor chain is treated as a cycle
+
+
+def chain_skill_writes_mode(agent: Any) -> str:
+    """The widest mode ``agent`` may use or pass on, re-derived from its whole grantor chain up to the root: every
+    link must still hold ``skill_manage`` (direct or deferred), every child link must carry a live grant, and each
+    link caps the ones below it. A dead or missing grantor, a cycle, or an unstamped delegated agent is review."""
+    mode, seen = INHERIT, set()
+    while True:
+        if agent is None or id(agent) in seen or len(seen) >= _MAX_CHAIN or not agent_holds_skill_manage(agent):
+            return REVIEW
+        seen.add(id(agent))
+        stamped = getattr(agent, "_delegate_skill_writes_mode", None)
+        if stamped is None:  # the root: the top-level agent, never a delegated one
+            return REVIEW if getattr(agent, "_delegate_depth", 0) else mode
+        if getattr(agent, "_delegate_skill_writes", False) is not True:
+            return REVIEW
+        mode = narrower_mode(mode, stamped)
+        if mode == REVIEW:
+            return REVIEW
+        grantor = getattr(agent, "_delegate_skill_grantor", None)
+        agent = grantor() if callable(grantor) else None
+
+
+def configured_skill_writes_mode(delegation_cfg: Any, parent_agent: Any) -> str:
+    """The mode a new child of ``parent_agent`` may get: the trusted setting, capped by the parent's whole grantor
+    chain (review when any ancestor lost ``skill_manage``)."""
+    mode = normalize_skill_writes_mode((delegation_cfg or {}).get("skill_writes") if isinstance(
+        delegation_cfg, dict) else None)
+    if is_delegated_child_context() and getattr(parent_agent, "_delegate_skill_writes_mode", None) is None:
+        return REVIEW  # spawned from inside a child by an agent that carries no grant
+    return narrower_mode(mode, chain_skill_writes_mode(parent_agent))
+
+
 @dataclass(frozen=True)
 class _Grant:
     delegation_id: str  # the child whose turn holds it; any other child running in this context has none
     child: Callable[[], Any]  # weak reference: re-checked at every call
+    mode: str
 
 
 _GRANT: ContextVar[Optional[_Grant]] = ContextVar("hermes_child_skill_write_grant", default=None)
 
 _REFUSAL = (
-    "skill_manage is not available to a subagent: skill writes change the parent's skills, so they stay with "
-    "the parent. Use skills_list/skill_view to read skills, and return any proposed skill change in your "
-    "final summary for the parent to apply."
+    "skill_manage is not available to this subagent (delegation.skill_writes: review): skill writes change the "
+    "parent's skills, so they stay with the parent. Use skills_list/skill_view to read skills, and return any "
+    "proposed skill change in your final summary for the parent to apply."
 )
 
 
 def child_skill_write_disabled_toolsets(granted: bool) -> list[str]:
-    """The extra deny toolset for a child's ``disabled_toolsets``: none when this child is granted."""
+    """The extra deny toolset for a child's ``disabled_toolsets``: none when this child may write (approval or
+    inherit)."""
     return [] if granted is True else [SKILL_WRITE_DENY_TOOLSET]
 
 
@@ -75,16 +121,19 @@ def agent_holds_skill_manage(agent: Any) -> bool:
         return False
 
 
-def grant_skill_writes(child: Any, parent_agent: Any, requested: bool) -> bool:
-    """Stamp a freshly built child with its effective grant: the trusted request, and only when the child it
-    produced actually holds ``skill_manage`` (route caps and disabled toolsets applied). Returns the grant."""
-    granted = requested is True and agent_holds_skill_manage(child)
+def grant_skill_writes(child: Any, parent_agent: Any, mode: str) -> str:
+    """Stamp a freshly built child with its effective mode: ``mode`` only when the child it produced actually
+    holds ``skill_manage`` (route caps and disabled toolsets applied), else review. Returns the mode."""
+    mode = normalize_skill_writes_mode(mode)
+    if mode != REVIEW and not agent_holds_skill_manage(child):
+        mode = REVIEW
     from tools.skill_lock import _child_skill_roots
     # The builder's skill roots, read now in its own scope: a profile route later moves the child's active home.
     child._delegate_parent_skill_roots = tuple(_child_skill_roots())
-    child._delegate_skill_writes = granted
-    child._delegate_skill_grantor = weakref.ref(parent_agent) if granted else None
-    return granted
+    child._delegate_skill_writes_mode = mode
+    child._delegate_skill_writes = mode != REVIEW
+    child._delegate_skill_grantor = weakref.ref(parent_agent) if mode != REVIEW else None
+    return mode
 
 
 @contextmanager
@@ -92,13 +141,13 @@ def child_skill_writes(child: Any) -> Iterator[None]:
     """Scope a child's turn: its grant (``child._delegate_skill_writes is True``) covers only this child.
     The file guard also keeps refusing the skill roots of the parents that built it (inside a profile route too).
     Enter it inside the child's ``delegated_child_context``."""
-    from agent.delegation_context import current_delegation_id
     from tools.skill_lock import _INHERITED_CHILD_ROOTS
 
     grant = None
     if getattr(child, "_delegate_skill_writes", False) is True:
         try:
-            grant = _Grant(current_delegation_id(), weakref.ref(child))
+            grant = _Grant(current_delegation_id(), weakref.ref(child),
+                           normalize_skill_writes_mode(getattr(child, "_delegate_skill_writes_mode", REVIEW)))
         except TypeError:  # an object that cannot be weakly referenced holds no grant
             grant = None
     token = _GRANT.set(grant)
@@ -111,42 +160,27 @@ def child_skill_writes(child: Any) -> Iterator[None]:
         _GRANT.reset(token)
 
 
-def _grant_holds(grant: Optional[_Grant]) -> bool:
-    from agent.delegation_context import current_delegation_id
-
-    if grant is None or not grant.delegation_id or grant.delegation_id != current_delegation_id():
-        return False
+def _grant_mode(grant: Optional[_Grant]) -> str:
+    """The mode this call runs under: the grant's, while every condition still holds, else review."""
+    if grant is None or grant.mode == REVIEW or not grant.delegation_id \
+            or grant.delegation_id != current_delegation_id():
+        return REVIEW
     child = grant.child()
-    if child is None or getattr(child, "_delegate_skill_writes", False) is not True:
-        return False
+    if child is None or getattr(child, "_delegate_skill_writes_mode", REVIEW) != grant.mode:
+        return REVIEW
     grantor = getattr(child, "_delegate_skill_grantor", None)
-    parent = grantor() if callable(grantor) else None
-    return parent is not None and agent_holds_skill_manage(child) and agent_holds_skill_manage(parent)
+    if not callable(grantor) or grantor() is None:
+        return REVIEW
+    return narrower_mode(grant.mode, chain_skill_writes_mode(child))
+
+
+def child_skill_writes_mode() -> Optional[str]:
+    """The skill-write mode of the delegated child making this call, or None outside a delegated child."""
+    if not is_delegated_child_context():
+        return None
+    return _grant_mode(_GRANT.get())
 
 
 def skill_writes_refusal() -> Optional[str]:
     """Why a ``skill_manage`` call made now is refused, or None. Outside a delegated child nothing changes."""
-    from agent.delegation_context import is_delegated_child_context
-
-    if not is_delegated_child_context():
-        return None
-    return None if _grant_holds(_GRANT.get()) else _REFUSAL
-
-
-def validate_skill_write_grants(grants: Any, task_count: int, parent_agent: Any) -> tuple[list[bool], Optional[str]]:
-    """``(per-task grants, None)`` or ``([], error)``. ``None`` grants nothing. Otherwise a list or tuple of
-    exactly one real ``bool`` per task; any ``True`` needs a top-level parent that holds ``skill_manage``."""
-    if grants is None:
-        return [False] * task_count, None
-    if not isinstance(grants, (list, tuple)) or len(grants) != task_count or not all(type(g) is bool for g in grants):
-        return [], (f"skill_write_grants must be a list of {task_count} booleans (true/false), one per task, "
-                    f"in task order; got {grants!r}.")
-    if any(grants):
-        from agent.delegation_context import is_delegated_child_context
-
-        if getattr(parent_agent, "_delegate_depth", 0) or is_delegated_child_context():
-            return [], "skill_write_grants: a subagent cannot grant skill writes to its own subagents."
-        if not agent_holds_skill_manage(parent_agent):
-            return [], ("skill_write_grants: the parent does not hold skill_manage, so it cannot grant it to a "
-                        "subagent.")
-    return list(grants), None
+    return _REFUSAL if child_skill_writes_mode() == REVIEW else None

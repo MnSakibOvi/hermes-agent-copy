@@ -1,11 +1,10 @@
-"""Delegated children get ``skill_manage`` only through a trusted, per-task grant.
+"""Delegated children get ``skill_manage`` only through the profile setting ``delegation.skill_writes``.
 
 Regression for CHILD: a child inherited ``skill_manage`` from a parent with the ``skills`` toolset, a
-mixed bundle (``hermes-cli``) or every tool, and could write the parent's skills. A child now keeps
-``skills_list``/``skill_view`` and is denied ``skill_manage``, as a leaf or an orchestrator. A direct
-Python caller may grant one task skill writes (``skill_write_grants``, strict bools, top-level parents
-holding ``skill_manage`` only); the model cannot, the grant never reaches a grandchild, and a continued
-child runs without it. The parent keeps its own ``skill_manage``.
+mixed bundle (``hermes-cli``) or every tool, and could write the parent's skills. In ``review`` (default) a child
+keeps ``skills_list``/``skill_view`` and is denied ``skill_manage``, as a leaf or an orchestrator; ``approval``
+queues its edits for human review; ``inherit`` writes normally. The model cannot set it, a nested child never
+widens it, and a continued child runs in review. The parent keeps its own ``skill_manage``.
 
 Real ``delegate_task``, child build, conversation loop, tool dispatch and skill tools run against a
 loopback fake model that only scripts which tool each agent calls.
@@ -165,22 +164,38 @@ def test_a_child_keeps_skill_reads_and_is_denied_skill_manage(request, deep, par
     assert (run.home / "skills" / "parent-write" / "SKILL.md").is_file()
 
 
-def test_a_trusted_grant_reaches_only_its_task_and_the_write_persists(run):
+def _mode_run(mode, deep=False):
+    """A run whose profile config sets ``delegation.skill_writes`` (the only way to set it)."""
+    deep_cfg = "  max_spawn_depth: 2\n  orchestrator_enabled: true\n" if deep else ""
+    return _run_fixture(f"delegation:\n{deep_cfg}  skill_writes: {mode}\n")
+
+
+@pytest.fixture
+def inherit_run():
+    r = _mode_run("inherit")
+    yield r
+    r.srv.stop()
+
+
+@pytest.fixture
+def approval_run():
+    r = _mode_run("approval")
+    yield r
+    r.srv.stop()
+
+
+def test_inherit_mode_from_config_lets_the_child_write_and_it_persists(inherit_run):
     from agent.subagents.spawn import delegate_task
 
+    run = inherit_run
     parent = run.parent(["hermes-cli"])
     run.script("task-granted", *_child_script("granted-write"))
-    run.script("task-plain", *_child_script("plain-write"))
-    out = json.loads(delegate_task(
-        tasks=[{"goal": "[task-granted] write a skill"}, {"goal": "[task-plain] write a skill"}],
-        skill_write_grants=[True, False], parent_agent=parent))
+    out = json.loads(delegate_task(goal="[task-granted] write a skill", parent_agent=parent))
     parent.close()
-    assert [r["status"] for r in out["results"]] == ["completed", "completed"], out
-
-    granted, plain = run.requests("task-granted"), run.requests("task-plain")
-    assert "skill_manage" in _tools(granted[0]) and "skill_manage" not in _tools(plain[0])
+    assert [r["status"] for r in out["results"]] == ["completed"], out
+    granted = run.requests("task-granted")
+    assert "skill_manage" in _tools(granted[0])
     assert _results(granted[-1])["skill_manage"][0]["success"] is True
-    assert not (run.home / "skills" / "plain-write").exists()
 
     # Persistent readback in a fresh process through the real skill tools.
     code = ("import json, sys; from tools.skills_tool import skill_view; "
@@ -193,6 +208,42 @@ def test_a_trusted_grant_reaches_only_its_task_and_the_write_persists(run):
     assert view["success"] is True and "WRITTEN" in view["content"]
 
 
+def test_approval_mode_from_config_queues_the_write_and_approve_applies_it(approval_run):
+    from agent.subagents.spawn import delegate_task
+    from hermes_cli.write_approval_commands import _approve
+
+    run = approval_run
+    parent = run.parent(["skills", "file"])
+    run.script("task-a", *_child_script("queued-write"))
+    out = json.loads(delegate_task(goal="[task-a] write a skill", parent_agent=parent))
+    parent.close()
+    assert [r["status"] for r in out["results"]] == ["completed"], out
+    child = run.requests("task-a")
+    assert "skill_manage" in _tools(child[0])
+    staged = _results(child[-1])["skill_manage"][0]
+    assert staged["success"] is True and staged["staged"] is True, staged
+    assert f"/skills approve {staged['pending_id']}" in staged["message"]
+    assert not (run.home / "skills" / "queued-write").exists()  # queued, not on disk
+    _approve("skills", [staged["pending_id"]], None)  # the human's /skills approve <id>, global approval off
+    assert "WRITTEN" in (run.home / "skills" / "queued-write" / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["", "grant", "yes"])
+def test_an_unrecognized_mode_is_review(mode):
+    from agent.subagents.spawn import delegate_task
+
+    run = _mode_run(repr(mode))
+    try:
+        parent = run.parent(["skills", "file"])
+        run.script("task-a", *_child_script("mode-write"))
+        delegate_task(goal="[task-a] write a skill", parent_agent=parent)
+        parent.close()
+        assert "skill_manage" not in _tools(run.requests("task-a")[0])
+        assert not (run.home / "skills" / "mode-write").exists()
+    finally:
+        run.srv.stop()
+
+
 def test_task_fields_the_model_controls_never_grant(run):
     """A model cannot grant itself through a task: grant-shaped fields are refused before any child starts,
     and asking for the write-only toolset by name still yields a child without skill_manage."""
@@ -200,7 +251,7 @@ def test_task_fields_the_model_controls_never_grant(run):
 
     parent = run.parent(["skills", "file"])
     refused = json.loads(delegate_task(tasks=[{"goal": "[task-x] write a skill", "skill_write_grants": [True],
-                                               "skill_writes": True}], parent_agent=parent))
+                                               "skill_writes": "inherit"}], parent_agent=parent))
     run.script("task-a", *_child_script("self-granted"))
     out = delegate_task(tasks=[{"goal": "[task-a] write a skill", "toolsets": ["skills", "skill_writes"]}],
                         parent_agent=parent)
@@ -212,100 +263,85 @@ def test_task_fields_the_model_controls_never_grant(run):
     assert not (run.home / "skills" / "self-granted").exists()
 
 
-@pytest.mark.parametrize("entry", ["registry", "agent"])
-def test_model_facing_entry_points_do_not_forward_a_grant(run, entry):
-    from tools.registry import registry
-
-    parent = run.parent(["skills", "delegation"])
-    seen = []
-    args = {"goal": "[task-a] go", "skill_write_grants": [True], "tasks": [{"goal": "[task-a] go",
-                                                                          "skill_write_grants": [True]}]}
-    spy = lambda **kw: seen.append(kw) or "{}"  # noqa: E731
-    with patch("agent.subagents.spawn.delegate_task", side_effect=spy), \
-            patch("tools.delegate_task_tool.delegate_task", side_effect=spy):
-        if entry == "registry":
-            registry.dispatch("delegate_task", args, parent_agent=parent)
-        else:
-            parent._dispatch_delegate_task(args)
-    parent.close()
-    assert len(seen) == 1 and seen[0].get("skill_write_grants") is None
-
-
-@pytest.mark.parametrize("grants", [True, [1], ["true"], [None], [True, True], (), "yes"],
-                         ids=["bare-bool", "int", "str", "none", "too-many", "empty", "str-seq"])
-def test_a_malformed_grant_refuses_the_spawn(run, grants):
+def test_the_python_entry_point_takes_no_grant(run):
     from agent.subagents.spawn import delegate_task
 
     parent = run.parent(["skills", "file"])
-    out = json.loads(delegate_task(goal="[task-a] go", skill_write_grants=grants, parent_agent=parent))
+    try:
+        with pytest.raises(TypeError):
+            delegate_task(goal="[task-a] go", skill_write_grants=[True], parent_agent=parent)  # pylint: disable=E1123
+    finally:
+        parent.close()
+
+
+def test_a_parent_without_skill_manage_gives_review(inherit_run):
+    from agent.subagents.skill_writes import configured_skill_writes_mode
+
+    parent = inherit_run.parent(["file"])
+    assert configured_skill_writes_mode({"skill_writes": "inherit"}, parent) == "review"
     parent.close()
-    assert "error" in out and "skill_write_grants" in out["error"], out
-    assert not run.requests("task-a")
 
 
-def test_a_parent_without_skill_manage_cannot_grant_it(run):
-    from agent.subagents.spawn import delegate_task
+@pytest.mark.parametrize("parent_mode, setting, expected", [
+    ("review", "inherit", "review"), ("approval", "inherit", "approval"), ("inherit", "approval", "approval"),
+    (None, "inherit", "review")])
+def test_a_delegated_parent_never_widens(deep_run, parent_mode, setting, expected):
+    import weakref
 
-    parent = run.parent(["file"])
-    out = json.loads(delegate_task(goal="[task-a] go", skill_write_grants=[True], parent_agent=parent))
-    parent.close()
-    assert "error" in out and "skill_manage" in out["error"], out
-    assert not run.requests("task-a")
+    from agent.subagents.skill_writes import configured_skill_writes_mode
 
-
-def test_a_delegated_parent_cannot_grant(deep_run):
-    from agent.subagents.spawn import delegate_task
-
+    root = deep_run.parent(["skills", "file", "delegation"])
     parent = deep_run.parent(["skills", "file", "delegation"])
     parent._delegate_depth = 1  # an orchestrator subagent spawning its own workers
-    out = json.loads(delegate_task(goal="[task-a] go", skill_write_grants=[True], parent_agent=parent))
+    if parent_mode is not None:
+        parent._delegate_skill_writes_mode = parent_mode
+        parent._delegate_skill_writes = parent_mode != "review"
+        parent._delegate_skill_grantor = weakref.ref(root)
+    assert configured_skill_writes_mode({"skill_writes": setting}, parent) == expected
     parent.close()
-    assert "error" in out and "skill_write_grants" in out["error"], out
-    assert not deep_run.requests("task-a")
+    root.close()
 
 
-def test_a_grant_never_reaches_a_child_routed_to_another_profile(run, tmp_path):
+def test_a_child_routed_to_another_profile_runs_in_review(run, tmp_path):
     """The parent's skill_manage covers its own profile; a profile route would write another profile's skills."""
     from agent.subagents.spawn import _build_child_agent
 
     parent = run.parent(["skills", "file"])
-    with pytest.raises(ValueError, match="another profile"):
-        _build_child_agent(task_index=0, goal="go", context=None, toolsets=None, model=None, max_iterations=3,
-                           task_count=1, parent_agent=parent, profile_home=tmp_path / "other", skill_writes=True)
+    other = tmp_path / "other"
+    write_hermes_home(other, run.srv.base_url, extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW)
+    child = _build_child_agent(task_index=0, goal="go", context=None, toolsets=None, model=None,
+                               max_iterations=3, task_count=1, parent_agent=parent,
+                               profile_home=other, skill_writes="inherit")
+    assert child._delegate_skill_writes_mode == "review" and "skill_manage" not in child.valid_tool_names
+    child.close()
     parent.close()
 
 
-def test_a_grant_is_refused_on_a_continue(run):
+def test_an_inherit_orchestrator_cannot_widen_its_workers_past_the_setting():
     from agent.subagents.spawn import delegate_task
 
-    parent = run.parent(["skills", "file"])
-    out = json.loads(delegate_task(action="continue", subagent_id="sa-0-missing", message="again",
-                                   skill_write_grants=[True], parent_agent=parent))
-    parent.close()
-    assert "error" in out and "skill_write_grants" in out["error"], out
-
-
-def test_a_granted_orchestrator_cannot_pass_the_grant_to_its_workers(deep_run):
-    from agent.subagents.spawn import delegate_task
-
-    parent = deep_run.parent(["skills", "file", "delegation"])
-    deep_run.script("task-lead", ToolCall("delegate_task", {"goal": "[task-worker] write a skill"}),
-                    _create("lead-write"), Text("LEAD-DONE"))
-    deep_run.script("task-worker", *_child_script("worker-write"))
-    delegate_task(goal="[task-lead] coordinate", skill_write_grants=[True], parent_agent=parent)
-    parent.close()
-
-    lead, worker = deep_run.requests("task-lead"), deep_run.requests("task-worker")
-    assert {"skill_manage", "delegate_task"} <= _tools(lead[0])
-    assert worker and "skill_manage" not in _tools(worker[0]) and "skill_view" in _tools(worker[0])
-    assert (deep_run.home / "skills" / "lead-write" / "SKILL.md").is_file()
-    assert not (deep_run.home / "skills" / "worker-write").exists()
+    deep_run = _mode_run("approval", deep=True)
+    try:
+        parent = deep_run.parent(["skills", "file", "delegation"])
+        deep_run.script("task-lead", ToolCall("delegate_task", {"goal": "[task-worker] write a skill"}),
+                        _create("lead-write"), Text("LEAD-DONE"))
+        deep_run.script("task-worker", *_child_script("worker-write"))
+        delegate_task(goal="[task-lead] coordinate", parent_agent=parent)
+        parent.close()
+        lead, worker = deep_run.requests("task-lead"), deep_run.requests("task-worker")
+        assert {"skill_manage", "delegate_task"} <= _tools(lead[0])
+        assert worker and "skill_view" in _tools(worker[0])
+        # Both run in approval at most: nothing lands on disk.
+        assert not (deep_run.home / "skills" / "lead-write").exists()
+        assert not (deep_run.home / "skills" / "worker-write").exists()
+    finally:
+        deep_run.srv.stop()
 
 
 # --- resumed children -------------------------------------------------------------------------------------------
 
 
-def test_a_continued_child_runs_without_its_earlier_grant():
+def test_a_continued_child_runs_without_its_earlier_grant(monkeypatch):
     """action='continue' rebuilds the child from its saved record: no grant is saved, so it is denied."""
     from persistence_assembly import open_persistence, profile_scope
     from terminal_backends.process_registry import process_registry
@@ -337,7 +373,7 @@ def test_a_continued_child_runs_without_its_earlier_grant():
         builds.append(kw)
         return child
 
-    parent = MagicMock()
+    parent = MagicMock(_delegate_skill_writes_mode=None)
     parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
     parent.api_mode, parent.model, parent.platform = "chat_completions", "parent-model", "cli"
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
@@ -358,8 +394,12 @@ def test_a_continued_child_runs_without_its_earlier_grant():
             return None
         return wait_until(find, what=f"completion of {delegation_id}")
 
+    from agent.subagents import spawn as spawn_mod
+    real_cfg = spawn_mod.delegate_tool_config._load_config
+    monkeypatch.setattr(spawn_mod.delegate_tool_config, "_load_config",
+                        lambda: {**real_cfg(), "skill_writes": "inherit"})
     with patch("run_agent.AIAgent", side_effect=build):
-        first = json.loads(delegate_task(tasks=[{"goal": "write a skill"}], skill_write_grants=[True],
+        first = json.loads(delegate_task(tasks=[{"goal": "write a skill"}],
                                          background=True, parent_agent=parent))
         completion(first["delegation_id"])
         again = json.loads(delegate_task(action="continue", subagent_id=first["subagent_ids"][0],
@@ -402,6 +442,10 @@ def _cap_provider():
 @pytest.fixture
 def capped(run, monkeypatch):
     monkeypatch.setattr("agent.subagents.routes._active_provider", lambda config: _cap_provider())
+    from agent.subagents import spawn as spawn_mod
+    real_cfg = spawn_mod.delegate_tool_config._load_config
+    monkeypatch.setattr(spawn_mod.delegate_tool_config, "_load_config",
+                        lambda: {**real_cfg(), "skill_writes": getattr(run, "mode", "review")})
     return run
 
 
@@ -416,8 +460,8 @@ def test_route_cap_preflight_and_construction_agree_on_the_grant(capped, cap, gr
 
     parent = capped.parent(["skills", "file"])
     capped.script("task-c", _create("capped-write"), Text("CHILD-DONE"))
-    out = json.loads(delegate_task(tasks=[{"goal": "[task-c] write a skill", "cap": cap}],
-                                   skill_write_grants=[granted], parent_agent=parent))
+    capped.mode = "inherit" if granted else "review"
+    out = json.loads(delegate_task(tasks=[{"goal": "[task-c] write a skill", "cap": cap}], parent_agent=parent))
     parent.close()
     reqs = capped.requests("task-c")
     if expect == "refused":
@@ -471,7 +515,7 @@ def _dispatch_as(child, name):
 @pytest.mark.parametrize("case", ["granted-control", "file-only-route", "child-disabled", "parent-disabled"])
 def test_direct_registry_dispatch_from_a_built_child_follows_its_real_tools(run, case):
     parent = run.parent(["skills", "file"])
-    child = _built_child(parent, skill_writes=True,
+    child = _built_child(parent, skill_writes="inherit",
                          **({"route_toolsets": ["file"]} if case == "file-only-route" else {}))
     if case == "parent-disabled":  # the parent's session dropped skill_manage after the child was granted
         parent.disabled_toolsets = ["skill_writes"]
@@ -497,7 +541,7 @@ def deferred_run():
 @pytest.mark.parametrize("granted", [True, False], ids=["granted", "ungranted"])
 def test_a_deferred_skill_manage_follows_the_same_grant(deferred_run, granted):
     parent = deferred_run.parent(["skills", "file", "tool_search"])
-    child = _built_child(parent, skill_writes=granted)
+    child = _built_child(parent, skill_writes="inherit" if granted else "review")
     # Granted: skill_manage is deferred behind tool_call. Ungranted: denied, so nothing is left to defer.
     assert "skill_manage" not in child.valid_tool_names, sorted(child.valid_tool_names)
     assert ("tool_call" in child.valid_tool_names) is granted, sorted(child.valid_tool_names)
@@ -511,33 +555,47 @@ def test_a_deferred_skill_manage_follows_the_same_grant(deferred_run, granted):
 # --- siblings running at the same time, and the schema retry turn -------------------------------------------------
 
 
-def test_overlapping_siblings_each_keep_their_own_grant(run):
+def test_overlapping_siblings_each_keep_their_own_grant(capped):
     from agent.subagents.spawn import delegate_task
 
+    run = capped
+    run.mode = "inherit"  # one setting covers every sibling; task-u's route cap leaves it without skill_manage
     keys = ["task-g1", "task-u", "task-g2"]
     run.barrier, run.barrier_keys = threading.Barrier(len(keys)), set(keys)
     for key in keys:
         run.script(key, _create(f"{key}-write"), Text("CHILD-DONE"))
-    parent = run.parent(["hermes-cli"])
-    out = json.loads(delegate_task(tasks=[{"goal": f"[{k}] write a skill"} for k in keys],
-                                   skill_write_grants=[True, False, True], parent_agent=parent))
+    parent = run.parent(["skills", "file"])
+    out = json.loads(delegate_task(tasks=[{"goal": f"[{k}] write a skill",
+                                           **({"cap": "file"} if k == "task-u" else {})} for k in keys],
+                                   parent_agent=parent))
     parent.close()
     assert run.met == set(keys), "the three children never ran at the same time"
     assert [r["status"] for r in out["results"]] == ["completed"] * 3, out
+    wire = {k: _tools(run.requests(k)[0]) for k in keys}
+    assert "skill_manage" in wire["task-g1"] and "skill_manage" in wire["task-g2"], wire
+    assert {"read_file", "write_file"} <= wire["task-u"], wire
+    assert not wire["task-u"] & {"skill_manage", "skills_list", "skill_view"}, wire
     assert [(run.home / "skills" / f"{k}-write").exists() for k in keys] == [True, False, True]
     manage = _results(run.requests("task-u")[-1]).get("skill_manage") or []
     assert not any(r.get("success") for r in manage), manage
 
 
 @pytest.mark.parametrize("granted", [True, False], ids=["granted", "ungranted"])
-def test_the_output_schema_retry_turn_keeps_the_childs_own_grant(run, granted):
+def test_the_output_schema_retry_turn_keeps_the_childs_own_grant(granted):
     from agent.subagents.spawn import delegate_task
 
+    run = _mode_run("inherit" if granted else "review")
+    try:
+        _retry_case(run, granted, delegate_task)
+    finally:
+        run.srv.stop()
+
+
+def _retry_case(run, granted, delegate_task):
     parent = run.parent(["skills", "file"])
     run.script("task-r", Text("not json"), _create(f"retry-{granted}".lower()), Text('{"ok": true}'))
     out = json.loads(delegate_task(goal="[task-r] write a skill, answer as JSON", parent_agent=parent,
-                                   output_schema={"type": "object", "required": ["ok"]},
-                                   skill_write_grants=[granted]))
+                                   output_schema={"type": "object", "required": ["ok"]}))
     parent.close()
     assert len(run.requests("task-r")) >= 3, out  # first answer, retry turn's tool call, retry answer
     assert (run.home / "skills" / f"retry-{granted}".lower()).exists() is granted

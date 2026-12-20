@@ -174,17 +174,17 @@ def path_refusal(paths: Iterable[str]) -> str | None:
 
 CHILD_SKILL_FILE_REFUSAL = (
     "{path} is inside a skills directory ({root}). A subagent cannot change skill files with write_file or "
-    "patch: skill changes go through skill_manage (available to a subagent only when its parent granted it), "
+    "patch: skill changes go through skill_manage (available to a subagent only under delegation.skill_writes), "
     "so the user's locks and write approval apply. Report the change you would make in your final summary.")
 
 
-def _norm_key(path: "str | os.PathLike[str]") -> str:
+def _norm_key(path: str | os.PathLike[str]) -> str:
     """Absolute, link-resolved, case-folded where the filesystem folds case (Windows): the form two spellings
     of one location share. A path that does not exist yet resolves through its nearest existing parent."""
     return os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(str(path)))))
 
 
-def _entry_keys(path: "str | os.PathLike[str]") -> list[str]:
+def _entry_keys(path: str | os.PathLike[str]) -> list[str]:
     """Both locations a file operation on *path* can touch: the directory entry itself (parent resolved, last
     name kept, as ``workspace_paths._resolve_entry_for_task`` does for delete/rename) and the resolved target.
     A link inside a skills dir that points out is deleted or moved as an entry inside the skills dir; a link

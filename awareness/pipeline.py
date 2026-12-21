@@ -276,7 +276,8 @@ def _ration_and_wake(store: Any, session_id: str, now: datetime) -> Optional[Pos
     from cron.inbox_messages import headline_of
 
     text = "\n\n".join(part for part in (without_footer(result.reply), choices) if part)
-    return Post(text, result.headline or headline_of(result.reply.split("\n", 1)[0]), _source_of(plan.wake))
+    return Post(text, result.headline or headline_of(result.reply.split("\n", 1)[0]), _source_of(plan.wake),
+                _reason_of(plan.wake))
 
 
 _APP_NAMES = {"gmail": "Gmail", "googlecalendar": "Google Calendar", "outlook": "Outlook", "slack": "Slack"}
@@ -286,6 +287,13 @@ def _source_of(items: Sequence[QueuedChange]) -> str:
     """The Inbox row's source line, like a mail client's: the apps the message is about ("From Gmail")."""
     names = sorted({_APP_NAMES.get(i.app.lower(), i.app.capitalize()) for i in items if i.app})
     return "From " + ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "") if names else "From your watches"
+
+
+def _reason_of(items: Sequence[QueuedChange]) -> str:
+    """Why the wake mattered, in triage's words, only when its items carry one recorded reason: a batch
+    with several reasons names none rather than pin one item's reason on the whole message."""
+    reasons = {i.reason.strip() for i in items if i.reason and i.reason.strip()}
+    return reasons.pop() if len(reasons) == 1 else ""
 
 
 def _save_notes(store: Any, notes: Sequence[str]) -> None:
@@ -316,7 +324,7 @@ def flush_posts(store: Any, posts: Sequence[Post] = ()) -> None:
     from awareness.session import post_to_main_chat
 
     flush_waiting(lambda post, post_id: post_to_main_chat(store, post.text, headline=post.headline, source=post.source,
-                                                          post_id=post_id),
+                                                          reason=post.reason, post_id=post_id),
                   posts)
 
 

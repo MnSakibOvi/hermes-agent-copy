@@ -43,6 +43,8 @@ export interface ConnectorAppRowProps {
   onCta: (card: ConnectorCardModel) => void
   onOpen: (card: ConnectorCardModel) => void
   onPrefetch?: (card: ConnectorCardModel) => void
+  /** Awareness watches this app's local server: an "unused" server is in use for watching. */
+  watching?: boolean
 }
 
 /** One app line: the 50px mark, a name and one clipped description, then its action. */
@@ -51,7 +53,8 @@ export const ConnectorAppRow = memo(function ConnectorAppRow({
   card,
   onCta,
   onOpen,
-  onPrefetch
+  onPrefetch,
+  watching = false
 }: ConnectorAppRowProps) {
   const copy = useConnectionsCopy()
   const { t } = useI18n()
@@ -62,7 +65,13 @@ export const ConnectorAppRow = memo(function ConnectorAppRow({
   const label = busy ? copy.card.waiting : copy.card[kind]
   // A local MCP server's live state, the one thing the classic card could tell at a glance. Hosted
   // apps keep their account summary in the drawer: their row has no probe behind it.
-  const status = card.residency === 'local' ? t.connectorsPage.card.state[card.stateWord] : null
+  // The same words the app's sheet uses, so the row never says "unused" for a server Awareness reads.
+  const status =
+    card.residency !== 'local'
+      ? null
+      : watching && card.stateWord === 'serverOnUnused'
+        ? t.awareness.watch.inUseForWatching
+        : t.connectorsPage.card.state[card.stateWord]
   const reason =
     card.residency === 'local' && card.reason
       ? (card.reason.text ?? t.connectorsPage.card.reason[card.reason.key])
@@ -183,6 +192,8 @@ export interface ConnectionsDirectoryRedesignProps {
   busyKey?: null | string
   cards: readonly ConnectorCardModel[]
   filter: ConnectionsFilterState
+  /** Rendered under the app sections (the Awareness panel). */
+  footer?: ReactNode
   hideHeader?: boolean
   hostedFailed?: boolean
   loading?: boolean
@@ -195,6 +206,8 @@ export interface ConnectionsDirectoryRedesignProps {
   onPrefetch?: (card: ConnectorCardModel) => void
   onRetryHosted?: () => void
   onSelectCategory: (category: ConnectionCategoryId) => void
+  /** Card keys whose local server Awareness watches. */
+  watched?: ReadonlySet<string>
 }
 
 /**
@@ -207,6 +220,7 @@ export function ConnectionsDirectoryRedesign({
   busyKey = null,
   cards,
   filter,
+  footer,
   hideHeader = false,
   hostedFailed = false,
   loading = false,
@@ -218,7 +232,8 @@ export function ConnectionsDirectoryRedesign({
   onOpenCard,
   onPrefetch,
   onRetryHosted,
-  onSelectCategory
+  onSelectCategory,
+  watched
 }: ConnectionsDirectoryRedesignProps) {
   const copy = useConnectionsCopy()
   const deferredQuery = useDeferredValue(filter.query)
@@ -311,6 +326,7 @@ export function ConnectionsDirectoryRedesign({
                           onCta={onCtaClick}
                           onOpen={onOpenCard}
                           onPrefetch={onPrefetch}
+                          watching={watched?.has(cardKey(card)) ?? false}
                         />
                       ))}
                     </div>
@@ -321,6 +337,8 @@ export function ConnectionsDirectoryRedesign({
           })}
         </div>
       )}
+
+      {footer}
     </div>
   )
 }

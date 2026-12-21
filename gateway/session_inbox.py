@@ -86,7 +86,8 @@ def _message_item(store, home, message):
     return {'session_id': chat_id, 'job_id': '', 'job_name': message.headline, 'delivered_at': message.delivered_at,
             'preview': message.headline, 'unread': message.unread, 'running': False, 'kind': 'message',
             'record_id': message.record_id, 'message_id': row_id, 'chat_title': message.chat_title,
-            'headline': message.headline, 'source': message.source}
+            'headline': message.headline, 'source': message.source,
+            **({'reason': message.reason} if message.reason else {})}
 
 
 def _messages(store, limit):
@@ -99,8 +100,10 @@ def _list(store, limit, kinds=('run',)):
     # One bounded query returns the newest LIST_MAX live marked ids (the partial index
     # ``idx_sessions_model_config_key_live`` makes it a walk over the marked rows, not a scan of every
     # session, and a compressed root never appears: its continuation child carries the marker). Reading
-    # an item costs two more queries, so only the newest LIST_MAX are read; the unread badge counts that
-    # window. The page is its newest *limit* by delivery time.
+    # an item costs two more queries, so only the newest LIST_MAX of each kind are read; the unread badge
+    # counts that window. The page is its newest *limit* by delivery time, PLUS every unread item older
+    # than the cut: the badge counts it, so it is never dropped from view (runs and messages together
+    # can be up to twice LIST_MAX). ``older_read`` says how many read items the cut left out.
     items = []
     if 'run' in kinds:
         ids = store.sessions.recent_model_config_key_ids(INBOX_MARKER, LIST_MAX)
@@ -108,7 +111,10 @@ def _list(store, limit, kinds=('run',)):
     if 'message' in kinds:
         items += _messages(store, LIST_MAX)
     items.sort(key=lambda item: item['delivered_at'], reverse=True)
-    return {'items': items[:limit], 'unread_count': sum(item['unread'] for item in items)}
+    older = items[limit:]
+    kept = [item for item in older if item['unread']]
+    return {'items': items[:limit] + kept, 'unread_count': sum(item['unread'] for item in items),
+            'older_read': len(older) - len(kept)}
 
 
 async def list_items(connection, ref, params):

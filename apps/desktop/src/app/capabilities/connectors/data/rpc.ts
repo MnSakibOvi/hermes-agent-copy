@@ -185,3 +185,9 @@ export const setMcpBearerToken = (scope: ProfileScope, name: string, value: stri
 export const listMcpServers = (scope: ProfileScope) => call(scope, 'mcp.servers.list', {})
 
 export const mcpServerStatus = (scope: ProfileScope) => call(scope, 'mcp.servers.status', {})
+
+export const awarenessStatus = (scope: ProfileScope) => call(scope, 'awareness.status', {})
+
+// `exact` (off only): remove just the stored grant spelled `account`, never another watch it names.
+export const setAwarenessWatch = (scope: ProfileScope, account: string, on: boolean, exact = false) =>
+  call(scope, 'awareness.watch.set', exact ? { account, exact, on } : { account, on }, 'foreground')

@@ -10,13 +10,14 @@ const { dispatchNativeNotification, notify, requestGatewayForAgent } = vi.hoiste
 vi.mock('@/app/routes', () => ({ INBOX_ROUTE: '/inbox' }))
 vi.mock('@/store/connections', () => ({ $activeConnectionId: atom<null | string>('local') }))
 vi.mock('@/store/gateway', () => ({ requestGatewayForAgent }))
-vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default') }))
+vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default'), $profiles: atom([]) }))
 vi.mock('@/store/session', () => ({ $gatewayState: atom('open') }))
 vi.mock('@/store/native-notifications', () => ({ dispatchNativeNotification }))
 vi.mock('@/store/notifications', () => ({ notify }))
 
 import { $activeConnectionId as activeConnectionId } from '@/store/connections'
-import { $activeGatewayProfile } from '@/store/profile'
+import { $sessionsChangeNotice, $sessionsChangeTick } from '@/store/live-sync'
+import { $activeGatewayProfile, $profiles as profilesAtom } from '@/store/profile'
 import { $gatewayState } from '@/store/session'
 
 import {
@@ -34,6 +35,7 @@ import {
 
 // The real atom is read-only; the mock above is writable so tests can switch source.
 const $activeConnectionId = activeConnectionId as WritableAtom<null | string>
+const $profiles = profilesAtom as unknown as WritableAtom<{ name: string }[]>
 
 const item = (id: string, over: Partial<InboxItem> = {}): InboxItem => ({
   delivered_at: 1_700_000_000,
@@ -58,6 +60,7 @@ beforeEach(() => {
   $activeGatewayProfile.set('default')
   $gatewayState.set('open')
   _resetInboxForTests()
+  $profiles.set([])
   dispatchNativeNotification.mockReset()
   notify.mockReset()
   requestGatewayForAgent.mockReset()
@@ -81,7 +84,11 @@ describe('inbox store', () => {
     expect(notify).toHaveBeenCalledTimes(1)
     expect(notify.mock.calls[0][0].message).toContain('Open the Inbox')
     expect(dispatchNativeNotification).toHaveBeenCalledTimes(1)
-    expect(dispatchNativeNotification.mock.calls[0][0]).toMatchObject({ activate: '/inbox', global: true, kind: 'inbox' })
+    expect(dispatchNativeNotification.mock.calls[0][0]).toMatchObject({
+      activate: '/inbox',
+      global: true,
+      kind: 'inbox'
+    })
 
     // The same list again is not news.
     serveList([item('d'), item('c'), item('a'), item('b')])
@@ -159,7 +166,10 @@ describe('inbox store', () => {
     requestGatewayForAgent.mockResolvedValueOnce({})
     await markInboxItemRead('a')
 
-    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'homelab', 'marina', 'inbox.list', { limit: 200 })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'homelab', 'marina', 'inbox.list', {
+      kinds: ['run', 'message'],
+      limit: 200
+    })
     expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'homelab', 'marina', 'inbox.read', {
       read: true,
       session_id: 'a'
@@ -196,7 +206,10 @@ describe('inbox store', () => {
     serveList([item('a')])
     await refreshInbox()
 
-    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'default', 'inbox.list', { limit: 200 })
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'default', 'inbox.list', {
+      kinds: ['run', 'message'],
+      limit: 200
+    })
   })
 
   it('flags a failed first load (not a missing method) and clears it once a list lands', async () => {
@@ -217,5 +230,228 @@ describe('inbox store', () => {
     await refreshInbox()
     expect($inboxLoadError.get()).toBe(false)
     expect($inboxItems.get()).toHaveLength(1)
+  })
+
+  it("lists every profile's messages beside the active runs, each read through its own profile", async () => {
+    // Main Hermes posted a wake into its chat; a bot's routine result landed in its Bot Chat.
+    $profiles.set([{ name: 'default' }, { name: 'weatherbot' }])
+    const wake = item('bot-chat', {
+      delivered_at: 1_700_000_300,
+      headline: 'Dana needs your signature by 5pm',
+      job_name: 'Dana needs your signature by 5pm',
+      kind: 'message',
+      message_id: 42,
+      record_id: 'r1',
+      source: 'Watching gmail'
+    })
+    const routine = item('wb-chat', { delivered_at: 1_700_000_200, kind: 'message', message_id: 7, record_id: 'r2' })
+    requestGatewayForAgent.mockImplementation(async (_connection, profile, _method, params) =>
+      profile === 'default'
+        ? { items: [item('run-1'), wake], unread_count: 2 }
+        : { items: (params as { kinds: string[] }).kinds.includes('message') ? [routine] : [], unread_count: 1 }
+    )
+    await refreshInbox()
+
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'weatherbot', 'inbox.list', {
+      kinds: ['message'],
+      limit: 200
+    })
+    expect($inboxItems.get().map(entry => [entry.kind ?? 'run', entry.profile, entry.session_id])).toEqual([
+      ['message', 'default', 'bot-chat'],
+      ['message', 'weatherbot', 'wb-chat'],
+      ['run', undefined, 'run-1']
+    ])
+    expect($inboxUnreadCount.get()).toBe(3)
+
+    requestGatewayForAgent.mockReset()
+    requestGatewayForAgent.mockResolvedValue({ record_id: 'r2', session_id: 'wb-chat', unread: false })
+    await markInboxItemRead($inboxItems.get()[1])
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'weatherbot', 'inbox.read', {
+      kind: 'message',
+      read: true,
+      record_id: 'r2',
+      session_id: 'wb-chat'
+    })
+    expect($inboxUnreadCount.get()).toBe(2)
+  })
+
+  it('lists runs exactly as before on an older backend that refuses kinds', async () => {
+    $profiles.set([{ name: 'default' }, { name: 'weatherbot' }])
+    requestGatewayForAgent.mockImplementationOnce(async () => {
+      throw Object.assign(new Error('invalid_params: kinds'), { code: 4001 })
+    })
+    serveList([item('run-1')])
+    await refreshInbox()
+
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.list', { limit: 200 })
+    expect(requestGatewayForAgent).toHaveBeenCalledTimes(2) // never asks the other profiles
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['run-1'])
+  })
+
+  it("refreshes on another profile's change notice and when the profile roster changes", async () => {
+    vi.useFakeTimers()
+
+    try {
+      $profiles.set([{ name: 'default' }])
+      requestGatewayForAgent.mockImplementation(async () => ({ items: [], unread_count: 0 }))
+      const stop = watchInbox({ announce: false })
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      const calls = () => requestGatewayForAgent.mock.calls.length
+      const before = calls()
+
+      // A profile appears: its messages are now listed, so the list is read again.
+      $profiles.set([{ name: 'default' }, { name: 'weatherbot' }])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(calls()).toBeGreaterThan(before)
+      expect(requestGatewayForAgent.mock.calls.some(call => call[1] === 'weatherbot')).toBe(true)
+
+      // A change scoped to weatherbot alone (not the active profile) still refreshes the Inbox.
+      const afterRoster = calls()
+      const tick = $sessionsChangeTick.get() + 1
+
+      $sessionsChangeNotice.set({
+        changes: null,
+        connectionId: 'local',
+        fullRefresh: false,
+        profiles: ['weatherbot'],
+        tick
+      })
+      $sessionsChangeTick.set(tick)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(calls()).toBeGreaterThan(afterRoster)
+
+      // One for a profile this window does not list changes nothing.
+      const afterOther = calls()
+      const unrelated = tick + 1
+
+      $sessionsChangeNotice.set({
+        changes: null,
+        connectionId: 'local',
+        fullRefresh: false,
+        profiles: ['not-listed'],
+        tick: unrelated
+      })
+      $sessionsChangeTick.set(unrelated)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(calls()).toBe(afterOther)
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("re-reads only the profile a change names, and a profile whose read fails keeps what it showed", async () => {
+    vi.useFakeTimers()
+
+    try {
+      $profiles.set([{ name: 'default' }, { name: 'weatherbot' }, { name: 'notesbot' }])
+      const routine = item('wb-chat', { kind: 'message', message_id: 7, record_id: 'r2' })
+      let weatherbotDown = false
+      requestGatewayForAgent.mockImplementation(async (_connection, profile) => {
+        if (profile === 'weatherbot' && weatherbotDown) {
+          throw new Error('socket hang up')
+        }
+
+        return profile === 'weatherbot' ? { items: [routine], unread_count: 1 } : { items: [], unread_count: 0 }
+      })
+      const stop = watchInbox({ announce: false })
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect($inboxUnreadCount.get()).toBe(1)
+      requestGatewayForAgent.mockClear()
+
+      const tickFor = (profiles: string[]) => {
+        const tick = $sessionsChangeTick.get() + 1
+
+        $sessionsChangeNotice.set({ changes: null, connectionId: 'local', fullRefresh: false, profiles, tick })
+        $sessionsChangeTick.set(tick)
+      }
+
+      // A burst of changes in weatherbot alone: one read of weatherbot, none of the others.
+      tickFor(['weatherbot'])
+      tickFor(['weatherbot'])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(requestGatewayForAgent.mock.calls.map(call => call[1])).toEqual(['weatherbot'])
+
+      // Its next read fails: its message and unread count stay instead of dropping to zero.
+      weatherbotDown = true
+      requestGatewayForAgent.mockClear()
+      tickFor(['weatherbot'])
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(requestGatewayForAgent.mock.calls.map(call => call[1])).toEqual(['weatherbot'])
+      expect($inboxItems.get().map(entry => [entry.profile, entry.session_id])).toEqual([['weatherbot', 'wb-chat']])
+      expect($inboxUnreadCount.get()).toBe(1)
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a change landing while a full read is in flight is read once after it, never painted under it', async () => {
+    $profiles.set([{ name: 'default' }, { name: 'weatherbot' }])
+    const routine = (unread: boolean) =>
+      item('wb-chat', { kind: 'message', message_id: 7, record_id: 'r2', unread })
+    let releaseFirst!: () => void
+    let weatherbotReads = 0
+    requestGatewayForAgent.mockImplementation(async (_connection, profile) => {
+      if (profile === 'default') {
+        return { items: [], unread_count: 0 }
+      }
+
+      weatherbotReads += 1
+
+      if (weatherbotReads === 1) {
+        // The full read's weatherbot answer is the older one and lands last of its own read.
+        await new Promise<void>(resolve => (releaseFirst = resolve))
+
+        return { items: [routine(true)], unread_count: 1 }
+      }
+
+      return { items: [routine(false)], unread_count: 0 }
+    })
+
+    const full = refreshInbox()
+    await vi.waitFor(() => expect(weatherbotReads).toBe(1))
+    void refreshInbox(['weatherbot']) // weatherbot changed meanwhile
+    releaseFirst()
+    await full
+
+    expect(requestGatewayForAgent.mock.calls.map(call => call[1])).toEqual(['default', 'weatherbot', 'weatherbot'])
+    // The newer answer wins: the older in-flight one never overwrites it.
+    expect($inboxItems.get().map(entry => entry.unread)).toEqual([false])
+    expect($inboxUnreadCount.get()).toBe(0)
+  })
+
+  it("never announces a profile's existing backlog: its first good list is its baseline, however late", async () => {
+    $profiles.set([{ name: 'default' }, { name: 'weatherbot' }])
+    const message = (profile: string, id: string, at: number) =>
+      item(`${profile}-${id}`, { delivered_at: at, kind: 'message', message_id: at, record_id: id })
+    const lists: Record<string, InboxItem[] | 'down'> = { default: [], weatherbot: 'down' }
+    requestGatewayForAgent.mockImplementation(async (_connection, profile) => {
+      const list = lists[profile as string] ?? []
+
+      if (list === 'down') {
+        throw new Error('socket hang up')
+      }
+
+      return { items: list, unread_count: list.filter(entry => entry.unread).length }
+    })
+
+    await refreshInbox() // weatherbot's first read fails
+    lists.weatherbot = [message('weatherbot', 'old', 1)]
+    await refreshInbox() // its first good list: what was waiting is not news
+    expect(notify).not.toHaveBeenCalled()
+
+    $profiles.set([{ name: 'default' }, { name: 'weatherbot' }, { name: 'notesbot' }])
+    lists.notesbot = [message('notesbot', 'old', 2)]
+    await refreshInbox() // a profile that joined the roster later: the same
+    expect(notify).not.toHaveBeenCalled()
+    expect($inboxUnreadCount.get()).toBe(2)
+
+    lists.weatherbot = [message('weatherbot', 'new', 3), message('weatherbot', 'old', 1)]
+    await refreshInbox() // only what arrived after a profile's baseline is news
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(dispatchNativeNotification.mock.calls[0][0].tag).toBe('inbox:message:weatherbot:new')
   })
 })

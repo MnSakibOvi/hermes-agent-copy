@@ -9,13 +9,15 @@ import { $interfaceMode } from '@/store/interface-mode'
 
 import type { McpServersController } from '../../mcp/use-mcp-servers'
 import type { AccountOperation } from '../data/account-operations'
+import { $awareness, awarenessFor, useAwarenessOwner } from '../data/awareness'
 import type { WriteOutcome } from '../data/mutations'
 import type { ProviderAppsView } from '../data/provider-apps'
 import type { HostedConnectorsView } from '../data/queries'
-import { cardKey } from '../derive'
+import { cardKey, localServerName } from '../derive'
 import type { PendingRename } from '../hosted-dialog'
 import type { AccountRow, ConnectorCardModel } from '../types'
 
+import { AwarenessPanel } from './awareness-panel'
 import { ConnectionsCategoryDetail } from './category-detail'
 import { ConnectionSheet } from './connection-sheet'
 import { ConnectionToolsPage } from './connection-tools-page'
@@ -109,6 +111,15 @@ export function ConnectionsView({
   togglePendingKey = null
 }: ConnectionsViewProps) {
   const interfaceMode = useStore($interfaceMode)
+  const awareness = awarenessFor(useStore($awareness), useAwarenessOwner(profile)).status
+  // Local servers Awareness watches: their row says "In use for watching", as their sheet does.
+  const watched = useMemo(() => {
+    const keys = new Set((awareness?.accounts ?? []).map(entry => entry.key))
+
+    return new Set(
+      cards.filter(card => card.ways.local !== null && keys.has(`mcp:${localServerName(card)}`)).map(cardKey)
+    )
+  }, [awareness, cards])
   const mode: ConnectionInterfaceMode = interfaceMode === 'advanced' ? 'advanced' : 'simple'
   const [filter, setFilter] = useState<ConnectionsFilterState>(EMPTY_CONNECTIONS_FILTER)
   const [activeCategory, setActiveCategory] = useState<ConnectionCategoryId | null>(null)
@@ -250,6 +261,7 @@ export function ConnectionsView({
           onFilterChange={setFilter}
           onOpenCard={openSheet}
           onPrefetch={onPrefetch}
+          watched={watched}
         />
       ) : (
         <ConnectionsDirectoryRedesign
@@ -257,6 +269,7 @@ export function ConnectionsView({
           busyKey={busyKey}
           cards={cards}
           filter={filter}
+          footer={<AwarenessPanel cards={cards} profile={profile} />}
           hideHeader
           hostedFailed={hostedFailed}
           loading={loading}
@@ -269,6 +282,7 @@ export function ConnectionsView({
           onPrefetch={onPrefetch}
           onRetryHosted={onRetryHosted}
           onSelectCategory={setActiveCategory}
+          watched={watched}
         />
       )}
 

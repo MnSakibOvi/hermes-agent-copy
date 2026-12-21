@@ -28,6 +28,8 @@ class AccountStatus:
     filtered: int = 0
     queued: int = 0
     triage_calls: set = field(default_factory=set)
+    # Items handed to triage (each call sorts a batch of them).
+    triaged: int = 0
     wakes: set = field(default_factory=set)
     cap_holds: int = 0
     over_triage_limit: int = 0
@@ -52,12 +54,19 @@ class StatusReport:
     triage_calls: int
     wakes: int
     wakes_today: int
+    # The profile's local day so far (what a "Today" view shows), next to the 24-hour totals.
+    triaged_today: int
+    cost_today_usd: float
     digest_cost_usd: float
     comeback_cost_usd: float
     total_cost_usd: float
     waiting: int
     in_digest: int
     triage_model: str = ""  # the model the last triage call ran on; "" before the first
+    # Of ``triaged_today``, the items a triage call really gave a verdict (the rest were sorted in
+    # code, no model), and the model that did it: "" until one did today.
+    triaged_by_model_today: int = 0
+    sorted_by_model: str = ""
     # Read-only, for "Hermes treats these people as important" and "Quiet hours: 11pm-7am (...)".
     people: tuple[PersonStatus, ...] = ()
     quiet_hours: str = ""  # the label, e.g. "11pm-7am (from when you're usually active)"
@@ -71,6 +80,11 @@ class StatusReport:
 def _tick(row: AccountStatus, event: dict) -> None:
     row.seen += int(event["items"])
     row.filtered += int(event["filtered"])
+
+
+def _triage(row: AccountStatus, event: dict) -> None:
+    row.triage_calls.add(event["ref"])
+    row.triaged += int(event["items"])
 
 
 def _cap_hold(row: AccountStatus, event: dict) -> None:
@@ -92,7 +106,7 @@ def _notice(row: AccountStatus, event: dict) -> None:
 # event kind -> how it counts on its account's row (cost is summed for every kind).
 _COUNT = {
     "tick": _tick,
-    "triage": lambda row, event: row.triage_calls.add(event["ref"]),
+    "triage": _triage,
     "triage_failed": lambda row, event: row.triage_calls.add(event["ref"]),
     "wake": lambda row, event: row.wakes.add(event["ref"]),
     "cap_hold": _cap_hold,
@@ -100,6 +114,20 @@ _COUNT = {
     "dropped": _dropped,
     "notice": _notice,
 }
+
+
+def _sorted_by_model(today: list[dict]) -> tuple[int, str]:
+    """Today's verdicts the model really returned, and the model of the newest call that returned any.
+
+    Read only from the settled-triage events (``EVENT_TRIAGE_DONE``): one per account after each call,
+    ``items`` = verdicts actually returned (a partial answer only those, a failed call 0), ``model`` =
+    the model that answered. Durable and content-free, so retiring an account's queue rows on unwatch
+    never lowers what was sorted; a reservation (``triage``) is never read as sorted."""
+    from awareness.pipeline import EVENT_TRIAGE_DONE
+
+    done = [e for e in today if e["kind"] == EVENT_TRIAGE_DONE]
+    answered = [e for e in done if int(e["items"]) > 0 and str(e.get("model") or "")]
+    return sum(int(e["items"]) for e in done), (str(answered[-1]["model"]) if answered else "")
 
 
 def _triage_model() -> str:
@@ -183,17 +211,23 @@ def status_report(*, now: Optional[datetime] = None) -> StatusReport:
     day = local_day_start(now).isoformat()
     today = queue.events_since(day)
     wakes_today = len({e["ref"] for e in today if e["kind"] == "wake"})
+    by_model, sorted_by = _sorted_by_model(today)
     accounts = tuple(sorted(rows.values(), key=lambda r: r.account))
     settings = awareness_settings()
     calls = set().union(*(r.triage_calls for r in accounts))
     wakes = set().union(*(r.wakes for r in accounts))
     return StatusReport(
         accounts=accounts, triage_calls=len(calls), wakes=len(wakes), wakes_today=wakes_today,
+        # Sorted: a real triage verdict (never a reservation or a failed call), or in code before it
+        # (clear machine mail, awareness.filters.automated_mail).
+        triaged_today=by_model + sum(int(e["items"]) for e in today if e["kind"] == queue.EVENT_SORTED_IN_CODE),
+        cost_today_usd=sum(float(e["cost_usd"] or 0.0) for e in today),
         digest_cost_usd=digest_cost, comeback_cost_usd=comeback_cost,
         total_cost_usd=digest_cost + comeback_cost + other_cost + sum(r.cost_usd for r in accounts),
         waiting=len(queue.list_in_states(queue.ChangeState.new, queue.ChangeState.drained, queue.ChangeState.wake)),
         in_digest=len(queue.list_in_states(queue.ChangeState.digest)),
         triage_model=_triage_model(),
+        triaged_by_model_today=by_model, sorted_by_model=sorted_by,
         people=tuple(people_status()), quiet_hours=settings.quiet_label, quiet_start=f"{settings.quiet_start:%H:%M}",
         quiet_end=f"{settings.quiet_end:%H:%M}", quiet_source=settings.quiet_source.value,
         digest_at=settings.digest_label,

@@ -135,6 +135,46 @@ def test_a_check_in_reads_only_accounts_it_can_still_address_and_records_each_re
     assert row.last_checked == last_read("linear@conn_7") != ""
 
 
+def test_the_panel_says_checked_only_after_the_check_in_really_read_the_account(turns, monkeypatch):
+    """End to end over the real check-in: the scheduled job runs the turn, the turn reads the account
+    through the real ``connector_read`` tool (only the transport below it is stubbed), and the panel's
+    status (``awareness.status``) says checked, ok, a few times a day. Before that read, and when the
+    check-in only started (its shared stamp), it reads not checked yet."""
+    from tools.connectors import read_tool
+    from awareness.overview import awareness_overview
+
+    account = WatchAccount.parse("mcp:notes")
+    set_watching(account, True)
+    ensure_watcher_job(account)
+    queue.write_state(checkin.NO_FEED + account.key, "1")  # its server offers no feed tool
+    monkeypatch.setattr(checkin, "_read_tools", lambda acct: ["NOTES_LIST"])
+    monkeypatch.setattr(read_tool, "connector_read", lambda request, **kw: {"response": {"notes": []}})
+
+    def row():
+        return {a.key: a for a in awareness_overview().accounts}["mcp:notes"]
+
+    assert (row().coverage, row().last_check_at, row().last_status) == ("checkin", None, None)
+
+    queue.write_state("checkin_last", hermes_now().isoformat())  # a check-in merely started
+    assert (row().last_check_at, row().last_status) == (None, None)
+    queue.delete_state("checkin_last")
+
+    reads = []
+
+    def run_turn(store, session_id, prompt):  # the model reads the account, as the prompt asks
+        reads.append(read_tool.handle_connector_read({"app": "notes", "tool": "NOTES_LIST", "mcp": True}))
+        return SimpleNamespace(reply="[SILENT]", silent=True, headline="", cost_usd=0.0, proposals=(),
+                               session_id=session_id)
+
+    monkeypatch.setattr("awareness.wake.run_turn", run_turn)
+    assert run_checkin_job(_checkin_job(), "") == (True, "")
+
+    assert reads and "error" not in json.loads(reads[0])
+    checked = row()
+    assert (checked.coverage, checked.last_status, checked.check_every_minutes) == ("checkin", "ok", None)
+    assert checked.last_check_at and checked.last_ok_at
+
+
 
 def test_watching_an_account_without_a_feed_promises_the_check_in_and_logs_no_traceback(monkeypatch, capsys, caplog):
     """``hermes connectors watch`` describes the cadence the account actually gets: an MCP server with
@@ -150,7 +190,8 @@ def test_watching_an_account_without_a_feed_promises_the_check_in_and_logs_no_tr
         raise pull.NoFeed(f"MCP server {server!r} has none of the change-feed tools Hermes watches.")
 
     monkeypatch.setattr(pull, "_mcp_definition", no_feed)
-    connectors_cmd._set_watch(WatchAccount.parse("mcp:notes"), True)
+    # The CLI's own entry (`hermes connectors watch mcp:notes on`), the path the Desktop shares.
+    assert connectors_cmd._watch(SimpleNamespace(account="mcp:notes", state="on")) == 0
     said = capsys.readouterr().out
     assert "at most 4 times a day, at least 3 hours apart, outside your quiet hours" in said and "5m" not in said
 

@@ -588,11 +588,17 @@ class InboxItem(Result):
     chat_title: str | None = None
     headline: str | None = None
     source: str | None = None
+    # A message row about one triaged change: why it mattered, in triage's own words (absent otherwise).
+    reason: str | None = None
 
 
 class InboxListResult(Result):
+    # The newest *limit* items, then every unread item older than that cut (the badge counts them, so
+    # none is hidden): ``unread_count`` always equals the unread items listed.
     items: list[InboxItem]
     unread_count: int
+    # Read items older than the cut, left out of ``items`` (absent from older backends).
+    older_read: int = 0
 
 
 canonical_method("inbox.list", params=InboxListParams, result=InboxListResult,

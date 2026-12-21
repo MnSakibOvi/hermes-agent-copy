@@ -59,3 +59,16 @@ def test_cli_auto_maintenance_forwards_vacuum_interval(monkeypatch, tmp_path: Pa
         vacuum=True,
         sessions_dir=tmp_path / "sessions",
     )
+
+
+def test_cli_skips_fractional_retention(monkeypatch, caplog):
+    import hermes_cli.config
+    from hermes_cli.cli_auto_maintenance import _run_state_db_auto_maintenance
+
+    config = {"sessions": {"auto_prune": True, "retention_days": 0.5}}
+    monkeypatch.setattr(hermes_cli.config, "load_config", lambda: config)
+    session_db = MagicMock()
+    _run_state_db_auto_maintenance(session_db)
+
+    session_db.maybe_auto_prune_and_vacuum.assert_not_called()
+    assert "sessions.retention_days" in caplog.text

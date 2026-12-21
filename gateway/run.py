@@ -3523,23 +3523,6 @@ class GatewayRunner(
         return source
 
     @dataclasses.dataclass
-    class _HygieneSettings:
-        """Resolved session-hygiene configuration for one inbound turn."""
-        model: str
-        threshold_pct: float
-        compression_enabled: bool
-        hard_msg_limit: int
-        timeout_seconds: float
-        total_ceiling_seconds: float
-        max_turn_hold_seconds: float
-        failure_cooldown_seconds: float
-        config_context_length: Optional[int]
-        provider: Optional[str]
-        base_url: Optional[str]
-        api_key: Optional[str]
-        data: Any
-
-    @dataclasses.dataclass
     class _HygieneAttempt:
         """One detached hygiene compression attempt. ``cleanup_deferred`` is shared mutable state: wait
         handlers set it on raise paths; the owning ``finally`` reads it to decide on cleanup now."""

@@ -11801,6 +11801,18 @@
             "title": "Source",
             "type": "string"
           },
+          "stored_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stored Session Id"
+          },
           "model": {
             "anyOf": [
               {
@@ -12736,6 +12748,18 @@
             ],
             "default": null,
             "title": "Source"
+          },
+          "stored_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Stored Session Id"
           },
           "model": {
             "anyOf": [

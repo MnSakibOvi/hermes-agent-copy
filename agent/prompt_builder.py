@@ -1406,6 +1406,15 @@ def _render_skills_index(
             + "\n<available_skills>\n" + "\n".join(index_lines) + "\n</available_skills>"
             + hidden_note
         )
+    # A session without skill_manage (a delegated worker keeps only skills_list/skill_view) reports skill fixes
+    # instead of being told to patch or save skills it cannot write. The tool set keys the prompt cache.
+    if available_tools is not None and "skill_manage" not in available_tools:
+        _maintenance = ("If a skill has issues (missing steps, wrong commands, pitfalls you discovered), do not edit "
+                        "it: report the fix, and any workflow worth saving as a skill, in your final response.\n")
+    else:
+        _maintenance = ("If a skill has issues, fix it with skill_manage(action='patch').\n"
+                        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing "
+                        "steps, had wrong commands, or needed pitfalls you discovered, update it before finishing.\n")
     return (
         "## Skills\n"
         "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
@@ -1417,9 +1426,7 @@ def _render_skills_index(
         "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
         "code review, planning, and testing — load them even for tasks you already know how to do, because "
         "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        + _maintenance +
         "\n"
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"

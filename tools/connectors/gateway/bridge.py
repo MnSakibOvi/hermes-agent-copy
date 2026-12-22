@@ -17,12 +17,15 @@ from tools.connectors.gateway.errors import (
     REPLAY_STOPPED_HINT,
     REPLAY_STOPPED_MESSAGE,
     NOT_SET_UP,
+    SIGN_IN_EXPIRED,
     GatewayAuthError,
     GatewayUnavailable,
     SendRefused,
     ToolGatewayError,
     carries_gateway_answer,
+    gateway_auth_code,
     refuse_fresh_request,
+    sign_in_failure,
 )
 from tools.connectors.gateway.files import execute_with_files, model_parameters
 from tools.connectors.gateway.merge import (
@@ -40,7 +43,6 @@ from tools.managed_tool_gateway import _live, peek_nous_access_token
 
 logger = logging.getLogger(__name__)
 
-SIGN_IN_EXPIRED = "sign_in_expired"
 UNREACHABLE = "unreachable"
 NOT_SET_UP_MESSAGE = ("Hosted connectors are not set up for this user yet. "
                       "Call manage_connections to connect the app first; that sets them up.")
@@ -142,17 +144,10 @@ class ConnectorLeg:
     failure: Optional[str] = None
 
 
-_TOKEN_REJECTED_CODES = frozenset({"UNAUTHORIZED", "INVALID_TOKEN", "TOKEN_EXPIRED"})
-
-
 def _leg_failure(exc: Exception) -> Optional[str]:
-    if not isinstance(exc, GatewayAuthError):
+    if not isinstance(exc, GatewayAuthError) or exc.retryable:  # retryable: only the token refresh failed
         return UNREACHABLE
-    if exc.code == NOT_SET_UP:
-        return NOT_SET_UP
-    if exc.status == 401 or str(exc.code).upper() in _TOKEN_REJECTED_CODES:
-        return SIGN_IN_EXPIRED
-    return None
+    return sign_in_failure(exc)
 
 
 def _default_client_factory(call: Optional[CallRef] = None):
@@ -257,6 +252,9 @@ def run_remote(
     """``before_send`` runs before every execute transmission of each attempt (the literal-name retry
     included); a refusal it returns sends that request nothing (:class:`SendRefused`).
 
+    A call planned with a ``vendor_slug`` is sent as that slug only: its miss is final, never retried
+    under a name its caller did not verify.
+
     ``observe`` gets each answered miss that reported an account before its literal retry is staged,
     so the caller records it first: the retry's ``before_send`` then sees an account the miss revealed,
     and a retry that is refused or unanswered leaves that record (or a newer one) in place.
@@ -281,11 +279,13 @@ def run_remote(
         return [settle(entry, CallTrace(account_unreported=UNANSWERED_SEND)) for entry in unavailable]
 
     # Try the conventional prefix first; only confirmed misses get a literal retry.
-    sent = [dataclass_replace(plan, tool=vendor_slug_candidates(plan.connector, plan.tool)[0]) for plan in planned]
+    sent = [dataclass_replace(plan, tool=plan.vendor_slug or vendor_slug_candidates(plan.connector, plan.tool)[0])
+            for plan in planned]
     connect = functools.cache(client_factory or functools.partial(
         _default_client_factory, CallRef(turn_id=turn_id, tool_call_id=dispatch_id)))
     entries, traces = _execute(connect, sent, task_id, dispatch_id, before_send)
-    misses = [slot for slot, entry in enumerate(entries) if entry.get("error", {}).get("code") == "TOOL_NOT_FOUND"]
+    misses = [slot for slot, entry in enumerate(entries)
+              if entry.get("error", {}).get("code") == "TOOL_NOT_FOUND" and planned[slot].vendor_slug is None]
     if misses:
         if observe is not None:
             for slot in misses:
@@ -307,6 +307,12 @@ def run_remote(
             for slot, entry, trace in zip(retried, *_execute(connect, retry, task_id, dispatch_id, before_send)):
                 entries[slot], traces[slot] = entry, _after_miss(entries[slot], trace)
     return [settle(entry, trace) for entry, trace in zip(entries, traces)]
+
+
+def _execute_failure_code(exc: ToolGatewayError) -> str:
+    """PROVIDER_ERROR reads as a passing outage: a failed token refresh that may pass is one, an auth
+    rejection never is."""
+    return gateway_auth_code(exc) if isinstance(exc, GatewayAuthError) and not exc.retryable else "PROVIDER_ERROR"
 
 
 def _retry_refusal(miss: dict[str, Any], before_send: Optional[Callable[[], Optional[str]]],
@@ -367,7 +373,8 @@ def _execute(connect: Callable[[], Any], planned: list, task_id: Optional[str], 
         return _refused(planned, exc)
     except ToolGatewayError as exc:
         logger.warning("Connector execute for dispatch %s failed (%s): %s", dispatch_id, exc.code, exc)
-        entries = fill_remote_failure(planned, f"The connector gateway request failed: {exc}")
+        entries = fill_remote_failure(planned, f"The connector gateway request failed: {exc}",
+                                      code=_execute_failure_code(exc))
         for entry, trace in zip(entries, traces):
             # Only a failure carrying no gateway answer (no attempt got an HTTP response, or Hermes refused it
             # here first: no origin, no Nous identity yet) says nothing about the account, unless the call's

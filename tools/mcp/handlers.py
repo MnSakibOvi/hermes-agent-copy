@@ -9,7 +9,7 @@ import json
 import hashlib
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, AsyncIterator, Iterable
 if TYPE_CHECKING:
     from tools.mcp.connection import MCPServerTask
 from tools.mcp import events as _events
@@ -23,6 +23,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from approval.context import is_unattended_call
 from hermes_platform import declaration
 from tools.registry import invalidate_check_fn_cache, registry, tool_error
 from utils.text import strip_unicode_tags, strip_unicode_tags_deep
@@ -33,24 +34,30 @@ from tools.mcp.models import (
     _AdmissionLapsed, _call_admission, _caller_policy_key, _check_call_admission, _foreign_admission,
     _resolve_server_key, _server_key)
 from tools.mcp.schema import (
-    _MCP_HARD_RESULT_CAP_CHARS, _cache_mcp_audio_block, _cache_mcp_image_block, _mcp_result_with_native_images,
-    _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
+    _MCP_HARD_RESULT_CAP_CHARS, _UndeliveredContent, _cache_mcp_audio_block, _cache_mcp_image_block,
+    _mcp_result_with_native_images, _render_mcp_dropped_block_notice, _render_mcp_resource_block, _strip_reserved_meta_keys,
     _truncate_mcp_text_result)
 from tools.mcp.errors import (
     _TOOL_CALL_REJECTIONS, _TOOL_CALL_STATUSES, _auth_error_detail, _http_rejection_detail, _is_auth_error,
-    _is_session_expired_error, _is_ts_session_gate_error, _mcp_call_failed_message)
+    _is_session_expired_error, _is_ts_session_gate_error, _iter_exception_nodes, _mcp_call_failed_message,
+    _optional_types)
 from tools.mcp.errors import liveness_for
 from tools.mcp.policy import (
     RetrySafety,
     _RefusedRetry,
     _StdioChildExited,
+    _UndeliverableRead,
     _check_circuit_breaker,
+    _ended_cell_refusal,
     _never_reached_server,
     _record_call_outcome,
     _result_is_error,
     _strike,
     _trust_gate_check,
     classify_retry_safety,
+    read_only_call_active,
+    read_only_refusal,
+    reading_cell_active,
 )
 
 logger = logging.getLogger("tools.mcp.client")
@@ -86,6 +93,12 @@ _STDIO_DIED_AGAIN_MSG = (
 _STDIO_OUTCOME_UNCERTAIN_MSG = (
     "MCP server '{s}' lost its stdio subprocess after the tool call began. The operation may have completed, so "
     "Hermes did not replay it. Do NOT retry automatically; inspect the external state first.")
+_RETRY_OUTCOME_UNCERTAIN_MSG = (
+    "The connection to MCP server '{s}' was lost while this write-capable call was being retried after a "
+    "recovery, so the outcome is UNKNOWN — the operation may or may not have taken effect server-side. It was "
+    "NOT retried again to avoid a duplicate side effect. Verify whether the operation took effect (e.g. with a "
+    "read-only tool) before re-invoking it.")
+
 _SESSION_OUTCOME_UNCERTAIN_MSG = (
     "The MCP transport session to '{s}' expired while this write-capable call was in flight, so the outcome is "
     "UNKNOWN — the operation may or may not have taken effect server-side. It was NOT automatically retried to "
@@ -145,15 +158,44 @@ def _lookup_reconnectable_server(server_name: str, require_loop: bool = False):
     return srv if ok else None
 
 
+@dataclass(frozen=True)
+class _FinalAttempt:
+    """A recoverer's answer when its retry raised: stop recovering and report THIS attempt's failure,
+    whose exception and recorded HTTP rejection belong together (the first attempt's may be another kind)."""
+
+    exc: BaseException
+
+
+# mcp_types.CONNECTION_CLOSED: the code the SDK gives a request whose stream ended without an answer
+# (a literal, like errors._TS_SESSION_GATE_CODE, so this module does not import the optional SDK).
+_CONNECTION_CLOSED = -32000
+
+
+def _lost_in_flight(exc: BaseException, rejection: Optional[dict]) -> bool:
+    """The request went out and no answer came back: the SDK's synthesized ``CONNECTION_CLOSED``
+    (a stream that ended without a response) with no HTTP response recorded for it, or a transport
+    error from the stream itself. A recorded HTTP status (even with the same -32000 code, as the TS
+    session gate's 400) is the server's answer, and a failed connect never sent the request."""
+    if rejection is not None or _never_reached_server(exc):
+        return False
+    in_flight_types = tuple(
+        t for mod in ("httpx2", "httpx")
+        for t in _optional_types(mod, "ReadError", "WriteError", "RemoteProtocolError", "ReadTimeout"))
+    return any(
+        getattr(getattr(node, "error", None), "code", None) == _CONNECTION_CLOSED
+        or (in_flight_types and isinstance(node, in_flight_types))
+        for node in _iter_exception_nodes(exc)) or _is_session_expired_error(exc)
+
+
 def _retry_once(server_name: str, retry_call, op_description: str, what: str):
     """Re-run ``retry_call`` after a recovery step. Returns the result when the RPC completed
     (an application error is still the tool's real answer, and still a breaker strike per #10447);
-    None when the retry raised (caller falls through)."""
+    ``_FinalAttempt`` when the retry raised (``_dispatch`` reports that attempt)."""
     try:
         result = retry_call()
     except Exception as retry_exc:
         logger.warning("MCP %s/%s retry after %s failed: %s", server_name, op_description, what, retry_exc)
-        return None
+        return _FinalAttempt(retry_exc)
     return _record_call_outcome(server_name, result)
 
 
@@ -177,8 +219,8 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
                 server_name, srv, op_description=f"{op_description} after OAuth recovery", timeout=15):
             _models._reset_server_error(server_name)
         result = _retry_once(server_name, retry_call, op_description, "auth recovery")
-        if result is not None:
-            return result
+        if not isinstance(result, _FinalAttempt) or not (_is_auth_error(result.exc) or swallowed_401()):
+            return result  # an answer, or a retry that failed otherwise (403, 429, 5xx...): report it
     msg = _AUTH_FAILURE_MSG_BY_SHAPE.get(_http_auth_shape(server_name), _NEEDS_REAUTH_MSG)
     return _strike(server_name, msg.format(s=server_name, detail=_auth_error_detail(exc)),
                    needs_reauth=True, server=server_name)
@@ -396,7 +438,7 @@ def _run_admitted(server_name: str, server: Any, call, tool_timeout: float):
 
 def _dispatch(server_name: str, server: Any, op: str, call, tool_timeout: float, recoverers,
               on_final_failure: Callable[[BaseException], None], record_outcome: bool = False,
-              rejections: Optional[dict] = None) -> str:
+              rejections: Optional[dict] = None, call_may_have_side_effects: bool = False) -> str:
     """Mark the call started on *server* (doubles may lack ``mark_tool_call``), run coroutine function *call*
     on the MCP loop and, on failure, walk ``recoverers`` (``(server_name, exc, retry_call, op) -> Optional[str]``,
     None = not its kind; order matters). Unrecovered exceptions go through ``on_final_failure`` and become the
@@ -413,13 +455,29 @@ def _dispatch(server_name: str, server: Any, op: str, call, tool_timeout: float,
     except InterruptedError:
         return tool_error("MCP call interrupted: user sent a new message")
     except Exception as exc:
+        final = exc  # the failure reported: the last attempt's (each attempt resets ``rejections``)
         for recover in recoverers:
             recovered = recover(server_name, exc, call_once, op)
+            if isinstance(recovered, _FinalAttempt):
+                # One recovery per call: the retry's own failure is the answer. Handing it to the next
+                # recoverer would re-send a call the server refused (403, 429) or, for a write, report it
+                # as an uncertain outcome.
+                final = recovered.exc
+                break
             if recovered is not None:
                 return recovered
-        on_final_failure(exc)
+        on_final_failure(final)
         rejection = next(reversed(rejections.values()), None) if rejections else None
-        return tool_error(_mcp_call_failed_message(exc, rejection))
+        if call_may_have_side_effects and final is not exc and _lost_in_flight(final, rejection):
+            # A recovery's retry of a write went out and its answer was lost: like a session expiry on a
+            # write, the outcome is unknown, and it is not sent a third time.
+            return tool_error(_RETRY_OUTCOME_UNCERTAIN_MSG.format(s=server_name),
+                              outcome_uncertain=True, server=server_name)
+        # The final attempt's recorded status rides as data, whatever body shape the server sent (an
+        # opaque -32603 or a parsed JSON-RPC error), so a caller can class it (an auth or access refusal
+        # is not an outage) without reading the text; the text keeps the opaque-only detail rule.
+        status = rejection.get("status") if rejection else None
+        return tool_error(_mcp_call_failed_message(final, rejection), **({"http_status": status} if status else {}))
 
 
 @asynccontextmanager
@@ -565,16 +623,18 @@ def _error_result_text(result) -> str:
     return "".join(strip_unicode_tags(str(t)) for t in texts if t)
 
 
-def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str]]:
+def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str], list[str]]:
     """Text passes through; image/audio blocks are cached (MEDIA: tags); resource blocks are
     materialized rather than silently dropped; unsupported blocks become an inline drop notice
-    (kimi-code#3227). Returns ``(text, usable_parts, image_paths)``: ``usable_parts`` counts REAL
+    (kimi-code#3227). Returns ``(text, usable_parts, image_paths, undelivered)``: ``usable_parts`` counts REAL
     rendered blocks (whitespace-only text and drop notices excluded) for the structuredContent
     arbitration; ``image_paths`` are the files THIS call's image blocks were cached to — never
-    parsed back out of the text, where a server-written ``MEDIA:`` line could name any local file."""
+    parsed back out of the text, where a server-written ``MEDIA:`` line could name any local file;
+    ``undelivered`` describes each block whose content did not make it into the text or a file."""
     parts: list[str] = []
     usable_parts = 0
     image_paths: list[str] = []
+    undelivered: list[str] = []
     for block in (result.content or []):
         if getattr(block, "text", None):
             parts.append(strip_unicode_tags(block.text))
@@ -588,25 +648,50 @@ def _render_content_blocks(result, server_name: str) -> tuple[str, int, list[str
         if rendered:
             parts.append(rendered)
             usable_parts += 1
+            if isinstance(rendered, _UndeliveredContent):
+                undelivered.append(rendered)
             continue
         block_type = getattr(block, "type", None) or type(block).__name__
         if block_type in {"text", "resource", "audio", "image"}:
             logger.debug("MCP %s: content block type %r rendered empty", server_name, block_type)
+            if getattr(block, "data", None):  # media that was not decoded or cached: the model gets no marker
+                undelivered.append(f"[MCP {block_type} block could not be decoded or cached]")
         else:
             logger.warning("MCP %s: dropping unsupported content block type %r", server_name, block_type)
             parts.append(_render_mcp_dropped_block_notice(block, block_type))
-    return _truncate_mcp_text_result("\n".join(parts)), usable_parts, image_paths
+            undelivered.append(parts[-1])
+    return "\n".join(parts), usable_parts, image_paths, undelivered
 
 
-def _capped_structured_content(result):
+def _structured_json_len(structured: object) -> int:
+    """Length of ``structuredContent`` as JSON; 0 when absent or not serializable (kept as sent)."""
+    try:
+        return len(json.dumps(structured, ensure_ascii=False, default=str)) if structured is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _capped_structured_content(structured):
     """``structuredContent`` (or None); over the hard cap it degrades to the head+tail
     truncated JSON string (multi-MB JSON flood guard)."""
-    structured = mcp_field(result, "structured_content", "structuredContent")
-    try:
-        as_json = json.dumps(structured, ensure_ascii=False, default=str) if structured is not None else ""
-    except (TypeError, ValueError):
+    if _structured_json_len(structured) <= _MCP_HARD_RESULT_CAP_CHARS:
         return structured
-    return _truncate_mcp_text_result(as_json) if len(as_json) > _MCP_HARD_RESULT_CAP_CHARS else structured
+    return _truncate_mcp_text_result(json.dumps(structured, ensure_ascii=False, default=str))
+
+
+def _script_read_failure(text: str, structured: object, undelivered: list[str]) -> Optional[str]:
+    """A script read gets the whole value or fails. It reads ``structuredContent`` when the tool sent one,
+    else the text; the model's view of either may be cut to the cap, or carry a marker where a block's
+    content was dropped, which a script would take for the data. None when the value is whole."""
+    size = _structured_json_len(structured) if structured is not None else len(text)
+    if size > _MCP_HARD_RESULT_CAP_CHARS:
+        return _UndeliverableRead(tool_error(
+            f"MCP tool result is too large for a script read ({size:,} characters; the limit is "
+            f"{_MCP_HARD_RESULT_CAP_CHARS:,}). Ask the tool for less (filters, paging) and read again."))
+    if structured is None and undelivered:
+        return _UndeliverableRead(tool_error(_sanitize_error(
+            f"MCP tool result is incomplete, so the script read failed: {undelivered[0]}")))
+    return None
 
 
 def _content_dual_emits_structured(result, structured) -> bool:
@@ -666,13 +751,17 @@ def _json_type_stable_equal(left, right) -> bool:
 
 
 def _render_call_tool_result(result, server_name: str, image_paths: Optional[list[str]] = None, *,
-                             for_model: bool = False) -> str:
+                             for_model: bool = False, keep_structured: bool = False) -> str:
     """Pure: ``CallToolResult`` -> handler JSON (``image_paths``, when given, receives the files this
     call's image blocks were cached to). ``content`` and ``structuredContent`` are both
     forwarded, except that a ``structuredContent`` whose JSON also sits verbatim in a text block
     (the spec's backwards-compat dual-emit; compared as parsed JSON) is dropped, because that copy
-    would reach the model twice (kimi-code#3234). Any other usable text — a status line, a prose
-    summary, a reorganised rendering — keeps ``structuredContent`` alongside it (#115430): the
+    would reach the model twice (kimi-code#3234). ``keep_structured`` (a script's read-only call, which
+    reads the data rather than showing it to a model) keeps it as sent, the SDK's ``{"result": v}``
+    wrapper included, even on the registry's ``for_model`` path: next to other text the copy is not a
+    usable value on its own, and never cut: a script read whose value is over the hard cap, or whose
+    text stands in for dropped content, fails instead (``_script_read_failure``).
+    Any other usable text — a status line, a prose summary, a reorganised rendering — keeps ``structuredContent`` alongside it (#115430): the
     earlier "content wins whenever it rendered anything" rule irreversibly lost servers whose
     data lived only in ``structuredContent``, while the residual duplicate for a faithful
     reorganisation costs only tokens, so data-preservation wins. No richness or size heuristic is
@@ -680,15 +769,19 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
     (structuredContent-only servers); ``_meta`` minus reserved keys is always surfaced."""
     if mcp_field(result, "is_error", "isError", False):
         return tool_error(_sanitize_error(_truncate_mcp_text_result(_error_result_text(result) or "MCP tool returned an error")))
-    text_result, usable_parts, cached_images = _render_content_blocks(result, server_name)
+    text_result, usable_parts, cached_images, undelivered = _render_content_blocks(result, server_name)
     if image_paths is not None:
         image_paths.extend(cached_images)
-    structured = _capped_structured_content(result)
+    structured = mcp_field(result, "structured_content", "structuredContent")
+    if keep_structured and (failure := _script_read_failure(text_result, structured, undelivered)) is not None:
+        return failure
+    text_result, structured = _truncate_mcp_text_result(text_result), _capped_structured_content(structured)
     meta = _strip_reserved_meta_keys(mcp_field(result, "meta", "meta"))
     if structured is not None and usable_parts > 0:
-        if isinstance(structured, str) or _content_dual_emits_structured(result, structured):
+        if isinstance(structured, str) or (
+                not keep_structured and _content_dual_emits_structured(result, structured)):
             structured = None
-        elif for_model:
+        elif for_model and not keep_structured:
             text_result, structured = _collapse_sdk_wrapped_copy(result, text_result, structured, usable_parts)
     if structured is None and meta is None:
         return json.dumps({"result": text_result}, ensure_ascii=False)
@@ -705,12 +798,15 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
 
 
 @asynccontextmanager
-async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
+async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple, script_read: bool = False,
+                           attended: bool = False):
     """Keep admission behind discovery, but release the RPC lock for safe HTTP calls.
 
     Sampling has server-wide tool-loop state and elicitation reads single-slot caller
     context/callbacks. Neither can safely serve overlapping calls. Check the actual
-    transport on every attempt: a URL can use explicit or latched legacy SSE.
+    transport on every attempt: a URL can use explicit or latched legacy SSE. ``script_read``
+    is held for this call only, so both callbacks refuse a script read's requests and serve an
+    ordinary call's, whatever else is open on the server. An ``attended`` read's elicitation is served too.
     """
     async with server._rpc_lock:
         shared = (parallel and server._is_http() is True
@@ -719,13 +815,29 @@ async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
         if not shared:
             server._pending_call_context = contextvars.copy_context()
             server._pending_call_callbacks = turn_callbacks
+            server._pending_call_script_read = script_read
+            server._pending_call_attended_read = script_read and attended
             try:
                 yield
             finally:
                 server._pending_call_context = None
                 server._pending_call_callbacks = ()
+                server._pending_call_script_read = None
+                server._pending_call_attended_read = False
             return
     yield
+
+
+@asynccontextmanager
+async def _ordinary_rpc_scope(server: "MCPServerTask") -> AsyncIterator[None]:
+    """The RPC lock for a utility request. A script read never runs one, so the server's sampling and
+    elicitation requests during it are answered as usual even while a script read waits its turn."""
+    async with server._rpc_lock:
+        server._pending_call_script_read = False
+        try:
+            yield
+        finally:
+            server._pending_call_script_read = None
 
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, native_images: bool = False):
@@ -737,6 +849,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> Any:
+        if (refusal := read_only_refusal(server_name, tool_name, trust_only=True)) is not None:
+            return refusal
         booked: list = []
         error = _trust_gate_check(server_name, tool_name, booked, args)
         if error is not None:
@@ -744,11 +858,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         server, error = None, _check_circuit_breaker(server_name)
         if error is None:
             server, error = _acquire_call_server(server_name, tool_timeout)
-        if server is None:
+        if server is None or (error := read_only_refusal(server_name, tool_name)) is not None:
             for charge in booked:
                 charge.refund()
             return error
         read_only = classify_retry_safety(server_name, tool_name) is RetrySafety.SAFE_READ_ONLY
+        read_only_only = read_only_call_active()  # captured here: _call runs in the MCP loop's context
+        cell_active = reading_cell_active()
+        attended = not is_unattended_call()
         with _store.lock:
             parallel = _caller_policy_key(server_name) in _store.parallel_safe
         image_paths: list[str] = []
@@ -770,9 +887,16 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             rejections.clear()
             _TOOL_CALL_STATUSES.set(statuses)
             _TOOL_CALL_REJECTIONS.set(rejections)
-            async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
+            async with _tool_call_scope(server, parallel, turn_callbacks, read_only_only, attended), _track_inflight_rpc(
                     server, server_name, op, retry_safe=read_only):
                 _check_call_admission(server)
+                # Every attempt, retries too: a recovery rebuilds the session and refreshes the hints.
+                if (refused := read_only_refusal(server_name, tool_name, active=read_only_only)) is not None:
+                    return _RefusedRetry(refused)  # a local refusal: no breaker strike, never sent
+                # The connect and the RPC lock can outlast a script read's cell: then this attempt is not sent.
+                if cell_active is not None and (
+                        ended := _ended_cell_refusal(server_name, tool_name, active=cell_active)) is not None:
+                    return _RefusedRetry(ended)
                 prev_reached = reached_server
                 reached_server = True
                 try:
@@ -785,7 +909,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             if getattr(server, "_mark_session_proven", None) is not None:
                 server._mark_session_proven()
             image_paths.clear()
-            return _render_call_tool_result(result, server_name, image_paths, for_model=native_images)
+            return _render_call_tool_result(result, server_name, image_paths, for_model=native_images,
+                                            keep_structured=read_only_only)
 
         def _on_failure(exc):
             _models._bump_server_error(server_name)
@@ -804,7 +929,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             text = _dispatch(
                 server_name, server, op, _call, tool_timeout,
                 (_handle_stdio_child_exited_and_retry, auth, session_expired),
-                _on_failure, record_outcome=True, rejections=rejections)
+                _on_failure, record_outcome=True, rejections=rejections, call_may_have_side_effects=not read_only)
         finally:
             if not reached_server:
                 for charge in booked:
@@ -834,7 +959,7 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 rejections.clear()
                 _TOOL_CALL_STATUSES.set(statuses)
                 _TOOL_CALL_REJECTIONS.set(rejections)
-                async with server._rpc_lock:
+                async with _ordinary_rpc_scope(server):
                     _check_call_admission(server)
                     result = await rpc(server.session, args, server_name)
                 return json.dumps(render(result, server_name), ensure_ascii=False)
@@ -975,11 +1100,29 @@ def _declared_app_offerable(server_name: str) -> bool:
 _SCOPE_REFRESH_LOCKS = tuple(threading.RLock() for _ in range(16))
 
 _UTILITY_ORIGIN_PREFIX = "generated utility "
-_UTILITY_HANDLER_FACTORIES = {
+# ``(server_name, tool_timeout)`` -> the registry handler, ``handler(args, **kwargs) -> str``.
+_HandlerFactory = Callable[[str, float], Callable[..., str]]
+
+
+def _refused_in_read_only_calls(op: str, factory: _HandlerFactory) -> _HandlerFactory:
+    """Utility tools carry no readOnlyHint of their own (``subscribe_event`` writes), so a read-only-only
+    call never runs one, whatever a same-named native tool declared: refused before any connect."""
+    def _gated_factory(server_name: str, tool_timeout: float) -> Callable[..., str]:
+        handler = factory(server_name, tool_timeout)
+
+        def _gated(args: dict[str, Any], **kwargs: Any) -> str:
+            if (refusal := read_only_refusal(server_name, op, utility=True)) is not None:
+                return refusal
+            return handler(args, **kwargs)
+        return _gated
+    return _gated_factory
+
+
+_UTILITY_HANDLER_FACTORIES = {op: _refused_in_read_only_calls(op, factory) for op, factory in {
     "list_resources": _make_list_resources_handler, "read_resource": _make_read_resource_handler,
     "list_prompts": _make_list_prompts_handler, "get_prompt": _make_get_prompt_handler,
     "list_event_types": _events._make_list_event_types_handler, "subscribe_event": _events._make_subscribe_event_handler,
-    "unsubscribe_event": _events._make_unsubscribe_event_handler}
+    "unsubscribe_event": _events._make_unsubscribe_event_handler}.items()}
 
 
 def _normalize_server_trust(value: Any) -> str:

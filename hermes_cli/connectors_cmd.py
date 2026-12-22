@@ -1,11 +1,13 @@
-"""``hermes connectors``: list, connect, rename and remove hosted connector accounts, and turn apps on or
-off for one profile (agent)."""
+"""``hermes connectors``: list, connect, rename and remove hosted connector accounts, turn apps on or
+off for one profile (agent); ``call`` runs one read-only app tool for a check script and prints its
+JSON result."""
 
 from __future__ import annotations
 
 import re
 import sys
 import time
+from argparse import Namespace
 from typing import Any, Callable, NoReturn
 
 _POLL_SECONDS = 2.0
@@ -243,6 +245,58 @@ _LOCAL_ACTIONS: dict[str, Callable[[Any], int]] = {
 }
 
 
+def _register_config_hooks(args: Namespace) -> None:
+    """The read runs through the tool pipeline, but this command is not an agent launch, so nothing
+    else wires this profile's config.yaml shell hooks and outbound webhooks: a blocking pre_tool_call
+    hook must see the read as it sees any tool call. Consent as for every caller that cannot prompt
+    (a script has no one at the terminal): the allowlist, or an opt-in (--accept-hooks,
+    HERMES_ACCEPT_HOOKS, hooks_auto_accept); any other hook is skipped with a warning."""
+    from agent.outbound_webhooks import register_from_config as register_outbound_webhooks
+    from agent.shell_hooks import register_from_config
+    from hermes_cli.config import load_config
+
+    config = load_config()
+    register_from_config(config, accept_hooks=bool(getattr(args, "accept_hooks", False)), interactive=False)
+    register_outbound_webhooks(config)
+
+
+def _call(args: Namespace) -> int:
+    """Exit statuses are the script contract: 0 ok, 3 not signed in, 2 refused, 1 any other failure."""
+    import json
+
+    from tools.connectors import ConnectorReadError, ReadRequest, connector_read
+    from tools.mcp.policy import read_only_call
+
+    try:
+        arguments = json.loads(args.call_args)
+    except ValueError as exc:
+        print(f"--args is not valid JSON: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(arguments, dict):
+        print("--args must be a JSON object, for example '{\"limit\": 5}'.", file=sys.stderr)
+        return 2
+    _register_config_hooks(args)
+    try:
+        request = ReadRequest.parse({"app": args.app, "tool": args.tool, "account": args.account,
+                                     "arguments": arguments, "mcp": args.mcp})
+        if request.mcp:
+            from tools.mcp.runtime import shutdown_mcp_servers
+
+            # The server lives for this read only, so the read's scope also covers stopping it.
+            with read_only_call(request.app):
+                try:
+                    result = connector_read(request, connect_mcp=True)
+                finally:
+                    shutdown_mcp_servers()
+        else:
+            result = connector_read(request)
+    except ConnectorReadError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.exit_status
+    print(json.dumps(result, ensure_ascii=False, default=str))
+    return 0
+
+
 _ACTIONS: dict[str, Callable[[Any], int]] = {
     "list": _list,
     "ls": _list,
@@ -258,6 +312,9 @@ def cmd_connectors(args) -> int:
     from tools.connectors.gateway.errors import GatewayAuthError, ToolGatewayError
 
     action = getattr(args, "connectors_action", None) or "list"
+    if action == "call":
+        # Its own gate: an MCP server needs no Portal sign-in, and a missing sign-in is exit 3.
+        return _call(args)
     handler = _ACTIONS.get(action) or _LOCAL_ACTIONS.get(action)
     if handler is None:
         print(f"Unknown connectors action: {args.connectors_action}", file=sys.stderr)

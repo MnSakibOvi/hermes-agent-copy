@@ -4692,6 +4692,7 @@ export interface SkillCommandRef {
   description?: string
 }
 export interface LearningFramesParams {
+  profile?: string | null
   cols?: number | null
   rows?: number | null
   frames?: number | null
@@ -4746,6 +4747,7 @@ export interface LearningAxis {
   end: string
 }
 export interface LearningNodeParams {
+  profile?: string | null
   id?: string | null
 }
 export interface LearningDetailResult {
@@ -4762,6 +4764,7 @@ export interface LearningMutationResult {
   message?: string | null
 }
 export interface LearningEditParams {
+  profile?: string | null
   id?: string | null
   content?: string | null
 }

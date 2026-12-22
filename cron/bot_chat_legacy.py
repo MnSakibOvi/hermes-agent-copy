@@ -125,12 +125,14 @@ def _malformed(record: dict) -> str:
     return ""
 
 
-def _dispose(path: Path, record: dict) -> bool:
-    """Decide one queued record in place; False leaves it queued for a later tick."""
+def _dispose(path: Path, record: dict, adapters=None, loop=None) -> bool:
+    """Decide one queued record in place; False leaves it queued for a later tick. *adapters*/*loop*:
+    the tick's live delivery context, for a reroute (``_reroute``)."""
     from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
-    from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
+    from bots.live_delivery import find_canonical_live_owner
+    from cron.inbox_messages import deliver_routine_result
 
     if reason := _malformed(record):
         job = record.get("job")
@@ -153,10 +155,14 @@ def _dispose(path: Path, record: dict) -> bool:
             return False  # Owner not ready: discovery uncertainty is not a disposition.
         if owner is None:
             return False
+        if (record.get("job") or {}).get("execution_id") and _bot_chat_gone(home, record["id"]):
+            return _reroute(path, record, for_failure, adapters, loop)
         try:
-            receipt = deliver_to_live_owner(
-                home, owner, bot_chat_message(record.get("job") or {}, record["content"]),
-                delivery_id=record["id"], notification_category="diagnostic" if for_failure else "result")
+            # The same door as the first attempt (``scheduler_delivery``), so a recovered result is
+            # indexed for the Inbox exactly as an immediate one: once, under its delivery id.
+            receipt = deliver_routine_result(
+                home, owner, bot_chat_message(record.get("job") or {}, record["content"]), record.get("job") or {},
+                delivery_id=record["id"], **({"notification_category": "diagnostic"} if for_failure else {}))
         except Exception as exc:
             # The door is idempotent per id (a replay returns the existing receipt), so the
             # record stays queued for the next tick; log loudly once, quietly after.
@@ -179,6 +185,64 @@ def _dispose(path: Path, record: dict) -> bool:
     return True
 
 
+def _bot_chat_gone(home: Path, key: str) -> bool:
+    """The target profile has no Bot Chat now (deleted or renamed while this result was parked) and
+    the door holds no receipt for this id. A routine never creates a Bot Chat (``cron.bot_chat_fallback``);
+    an id the door already admitted or refused still replays through it."""
+    from bots.live_delivery import _bot_chat_tip, read_delivery_result
+
+    return not _bot_chat_tip(home) and read_delivery_result(home, key) is None
+
+
+def _reroute(path: Path, record: dict, for_failure: bool, adapters=None, loop=None) -> bool:
+    """Deliver a parked routine result whose Bot Chat is gone where the scheduler sends a fire that finds
+    none (``cron.bot_chat_fallback.fallback_deliver``), resolved in the job's own profile for this fire's
+    execution: its run session in the Inbox, its creating chat, or the home channel. It stays queued, backed off,
+    only when this attempt provably sent nothing (``SEND_PROOF``); a send that may have landed is kept
+    as ``ambiguous`` and never repeated. Sent with the tick's live *adapters*/*loop*, as the fire itself
+    would be: a relay-served or E2EE home channel has no standalone transport."""
+    from cron.bot_chat_fallback import fallback_deliver
+    from cron.jobs import get_job
+    from cron.scheduler_delivery import _deliver_result, _resolve_single_delivery_target
+    from cron.scheduler_delivery_standalone import SEND_PROOF, UNCERTAIN, UNSENT
+
+    parked = record["job"]
+    job = get_job(parked["id"]) if parked.get("id") else None
+    if job is None:
+        record.update(status="failed", error="its Bot Chat is gone and the routine no longer exists")
+        return True
+    job = {**job, "execution_id": parked["execution_id"]}
+    deliver = fallback_deliver(job, _resolve_single_delivery_target)
+    job.update(deliver=deliver, **({"failure_deliver": deliver} if for_failure else {}))
+    logger.warning("Job '%s': its Bot Chat is gone (a routine never creates one); delivering the parked "
+                   "result to '%s' instead", job.get("id"), deliver)
+    # Unlike the Bot Chat door, this destination cannot deduplicate by id. If the process
+    # stops or the final write fails, the next drain must not resend a possibly delivered post.
+    atomic_json_write(path, dict(record, status="ambiguous", rerouted_to=deliver,
+                                 error="may have been delivered, interrupted during reroute"),
+                      fsync_dir=True, mode=0o600)
+    try:
+        error = _deliver_result(job, record["content"], adapters, loop, for_failure=for_failure)
+    except Exception as exc:
+        if job.get(SEND_PROOF) == UNSENT:
+            _retry(record, exc)
+            return True
+        logger.warning("Job '%s': rerouted send broke off", job.get("id"), exc_info=True)
+        error = f"delivery to {deliver} broke off: {exc}"
+    # Not the job's ``last_delivery_reached_none``: that also covers a send whose answer was lost, and
+    # the stored copy may be an earlier attempt's.
+    proof = job.get(SEND_PROOF)
+    if error and proof == UNSENT:
+        _retry(record, RuntimeError(error))
+        return True
+    if error and proof == UNCERTAIN:
+        record.update(status="ambiguous", error=f"may have been delivered, not sent again: {error}",
+                      rerouted_to=deliver)
+        return True
+    record.update(status="rerouted", error=error, rerouted_to=deliver)
+    return True
+
+
 def _settle_parked(record: dict, job: dict) -> None:
     from cron.delivery_outcome import record_delivery_result, settle_quietly
     from cron.jobs import get_job
@@ -191,34 +255,37 @@ def _settle_parked(record: dict, job: dict) -> None:
     try:
         full_job = get_job(job["id"])
         if full_job is not None:
-            record_delivery_result(full_job, execution_id, record.get("error"))
+            record_delivery_result(full_job, execution_id, record.get("error"),
+                                   uncertain=record["status"] == "ambiguous")
     except Exception:
         logger.warning("Cron delivery %s: incident update failed", execution_id, exc_info=True)
 
 
-def drain_legacy_pending() -> None:
+def drain_legacy_pending(adapters=None, loop=None) -> None:
     """Admit queued legacy records to their live owner; an absent owner leaves them for a later tick.
+    *adapters*/*loop*: the gateway tick's live delivery context (None off the gateway), handed to a
+    reroute so a gateway-served fallback target is reached instead of retried forever.
 
     Each record is isolated: a malformed one is kept as ``ambiguous`` evidence and an
-    unexpected failure leaves only that record queued, so one bad file never stops cron.
+    interrupted reroute stays ambiguous, so one bad file never stops cron.
     """
     root = get_hermes_home().resolve() / "cron" / "bot_chat_pending"
     if not root.is_dir():
         return
     for path, record in _records(root, ("queued",)):
         try:
-            if record.get("retry_at", 0) > _now() or not _dispose(path, record):
+            if record.get("retry_at", 0) > _now() or not _dispose(path, record, adapters, loop):
                 continue
             atomic_json_write(path, record, fsync_dir=True, mode=0o600)
         except Exception as exc:
             logger.log(logging.DEBUG if path in _warned else logging.WARNING,
-                       "Legacy Bot Chat pending record %s left queued: %s", path, exc, exc_info=True)
+                       "Legacy Bot Chat pending record %s could not be finalized: %s", path, exc, exc_info=True)
             _warned.add(path)
             continue
         if record["status"] == "queued":
             continue
         logger.info("Legacy Bot Chat pending record %s -> %s", path.name, record["status"])
         job = record.get("job") or {}
-        if record["status"] in ("transferred", "suppressed", "failed") and job.get("execution_id"):
+        if record["status"] in ("transferred", "rerouted", "suppressed", "failed", "ambiguous") and job.get("execution_id"):
             # The run was held at ``delivery_queued`` while parked; the hand-off is its outcome.
             _settle_parked(record, job)

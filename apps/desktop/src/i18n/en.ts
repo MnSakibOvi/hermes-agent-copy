@@ -2496,6 +2496,7 @@ export const en: Translations = {
     back: 'Back',
     searchPlaceholder: 'Search sessions, views, and actions',
     goTo: 'Go to',
+    recent: 'Recent',
     goToSession: 'Go to session',
     branches: 'Branches',
     projects: 'Projects',

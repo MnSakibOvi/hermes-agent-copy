@@ -1900,6 +1900,8 @@ export const ruOverrides = {
     searchPlaceholder: 'Поиск сеансов, представлений и действий',
     goTo: 'Перейти',
     goToSession: 'Перейти к сеансу',
+    unsentDrafts: 'Неотправленные черновики',
+    unsentDraftsPlaceholder: 'Поиск по неотправленным черновикам…',
     branches: 'Ветви',
     projects: 'Проекты',
     openFolder: 'Открыть папку как проект…',
@@ -2905,7 +2907,8 @@ export const ruOverrides = {
       ageNow: 'сейчас',
       ageDay: 'д',
       ageHour: 'ч',
-      ageMin: 'м'
+      ageMin: 'м',
+      draft: 'Черновик'
     },
     dateDivider: {
       today: 'Ранее сегодня',

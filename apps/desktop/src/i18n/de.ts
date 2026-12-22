@@ -5393,7 +5393,8 @@ export const deOverrides = {
     page: {
       copyPageUrl: 'Seiten-URL kopieren',
       inspectElement: 'Element untersuchen'
-    }
+    },
+    searchWeb: text => `Google nach "${text}" durchsuchen`
   },
   assistant: {
     thread: {

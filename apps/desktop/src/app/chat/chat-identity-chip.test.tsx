@@ -10,6 +10,7 @@ import { registry } from '@/contrib'
 import { CHAT_HEADER_IDENTITY_AREA, type ChatHeaderIdentityContribution } from '@/lib/chat-header-identity'
 import { assistantTextPart, type ChatMessage } from '@/lib/chat-messages'
 import { publishSimpleChatChipHost, simpleChatChipHostId } from '@/lib/simple-chat-chip-host'
+import { $chatAgentChipCompact } from '@/store/chat-agent-chip'
 import { previewInterfaceMode } from '@/store/interface-mode'
 import { $profiles } from '@/store/profile'
 import {
@@ -142,6 +143,7 @@ describe('floating chat identity chip', () => {
 
   beforeEach(() => {
     setPortalPreferred(true)
+    $chatAgentChipCompact.set(false)
     $profiles.set([
       { has_env: false, is_default: true, model: null, name: 'default', path: '/p/default', provider: null, skill_count: 0 },
       { has_env: false, is_default: false, model: null, name: 'research', path: '/p/research', provider: null, skill_count: 0 }
@@ -180,6 +182,7 @@ describe('floating chat identity chip', () => {
   afterEach(() => {
     dispose?.()
     setPortalPreferred(false)
+    $chatAgentChipCompact.set(false)
     $profiles.set([])
     dispose = undefined
     cleanup()

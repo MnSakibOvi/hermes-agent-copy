@@ -239,14 +239,18 @@ function ComposerAboveStrip({
   setupGuide: boolean
   statusSessionId: string | null
 }) {
+  const { t } = useI18n()
+
   return (
     <div className={cn(composerFloatingStrip, 'px-[5px] pb-1.5 empty:hidden')} data-slot="composer-above">
       {connection?.banner && (
         <ComposerConnectionNotice
           machine={connection.connectionName}
           message={connection.banner}
-          onRetry={connection.retry}
+          onRetry={connection.historySignIn?.signIn ?? connection.retry}
           reconnecting={connection.reconnecting}
+          retryLabel={connection.historySignIn ? t.boot.errors.signInAgain : undefined}
+          retryPending={connection.historySignIn?.pending}
         />
       )}
       <SendTargetHint />

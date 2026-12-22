@@ -13,11 +13,19 @@
  */
 
 import { type ChatMessage, rearmRunningToolTail, toChatMessages } from '@/lib/chat-messages'
-import type { SessionMessage, SessionResumeResult } from '@/types/hermes'
+import type { SessionMessage, SessionMessagesResponse, SessionResumeResult } from '@/types/hermes'
 
 import { reconcilePersistedLiveTurn } from './persisted-live-turn'
 import { turnSettledSince } from './settled-turns'
-import { appendLiveSessionProjection, reconcileDurableHistory } from './utils'
+import {
+  appendLiveSessionProjection,
+  chatMessageArraysEquivalent,
+  dedupeInflightUserAgainstTranscript,
+  overlayConcurrentMessageChanges,
+  preserveLocalPendingTurnMessages,
+  reconcileDurableHistory,
+  removeRepresentedLocalLiveProjection
+} from './utils'
 
 /**
  * Whether a re-resume of the chat on screen must keep the live transcript: a
@@ -45,7 +53,13 @@ export function missingSourceHistory(
 
 /** A live projection, journal tail or pending local row can be nonempty even
  * when history was lost. Retry instead of replacing a painted conversation. */
-export function needsHistoryRetry({ painted, resumed, page, listed, preferred }: {
+export function needsHistoryRetry({
+  painted,
+  resumed,
+  page,
+  listed,
+  preferred
+}: {
   painted: ChatMessage[] | null
   resumed: SessionResumeResult
   page?: SessionMessage[]
@@ -90,6 +104,85 @@ export function reconcileAuthoritativeMessages(
     liveProjection,
     authoritativeMessages
   )
+}
+
+interface ResumeTranscriptChoice {
+  authoritativeSnapshot?: boolean
+  currentMessages: ChatMessage[]
+  localSnapshot: ChatMessage[]
+  prefetchApplied: boolean
+  prefetchMatchesResumedSession: boolean
+  prefetchedResult: SessionMessagesResponse | null
+  prefetchedTranscriptMessages: ChatMessage[] | null
+  resumeStartMessages: ChatMessage[]
+  resumeStartedAt: number
+  resumed: SessionResumeResult
+  resumedSameSelectedSession: boolean
+}
+
+/** Select the authoritative history for a cold resume before publishing runtime changes. */
+export function selectResumeTranscript({
+  authoritativeSnapshot,
+  currentMessages,
+  localSnapshot,
+  prefetchApplied,
+  prefetchMatchesResumedSession,
+  prefetchedResult,
+  prefetchedTranscriptMessages,
+  resumeStartMessages,
+  resumeStartedAt,
+  resumed,
+  resumedSameSelectedSession
+}: ResumeTranscriptChoice): ChatMessage[] {
+  const hasLiveProjection = Boolean(resumed.inflight || resumed.queued)
+
+  // A reply the live stream settled during the RPC is newer than this snapshot.
+  if (
+    (authoritativeSnapshot && resumed.messages.length === 0 && !hasLiveProjection) ||
+    liveTurnSettledDuringResume(resumed, resumeStartedAt, resumedSameSelectedSession)
+  ) {
+    return currentMessages
+  }
+
+  if (prefetchApplied && prefetchMatchesResumedSession) {
+    if (hasLiveProjection && prefetchedTranscriptMessages) {
+      const runtimeMessages = toChatMessages(resumed.messages)
+      const previousMessages = removeRepresentedLocalLiveProjection(currentMessages, resumed)
+
+      // Omitted-messages resumes stay safe here: `resumed.messages`
+      // is empty, so `runtimeMessages` has no anchor and the dedupe
+      // helper returns the projection unchanged, while the REST
+      // prefetch below remains the authoritative transcript — the
+      // same "graft, don't rebuild" outcome the pre-restructure
+      // messages_omitted branch produced.
+      const liveProjection = dedupeInflightUserAgainstTranscript(prefetchedTranscriptMessages, runtimeMessages, resumed)
+
+      const resumedMessages = reconcileAuthoritativeChatMessages(
+        prefetchedTranscriptMessages,
+        previousMessages,
+        liveProjection,
+        prefetchedResult?.messages
+      )
+
+      const withConcurrentChanges = overlayConcurrentMessageChanges(resumedMessages, localSnapshot, currentMessages)
+
+      return chatMessageArraysEquivalent(currentMessages, withConcurrentChanges)
+        ? currentMessages
+        : withConcurrentChanges
+    }
+
+    if (!hasLiveProjection) {
+      return localSnapshot
+    }
+  }
+
+  const previousMessages = resumedSameSelectedSession
+    ? preserveLocalPendingTurnMessages(currentMessages, resumeStartMessages)
+    : currentMessages
+
+  const resumedMessages = reconcileAuthoritativeMessages(resumed.messages, previousMessages, resumed)
+
+  return chatMessageArraysEquivalent(currentMessages, resumedMessages) ? currentMessages : resumedMessages
 }
 
 /** Session-state patch for a restored blocking prompt row; the first non-null projection is used. */

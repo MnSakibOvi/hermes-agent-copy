@@ -143,6 +143,8 @@ class ConnectorLeg:
 
 
 _TOKEN_REJECTED_CODES = frozenset({"UNAUTHORIZED", "INVALID_TOKEN", "TOKEN_EXPIRED"})
+# The entry code of an execute that failed on the sign-in itself, so a caller can tell it from an outage.
+_AUTH_ENTRY_CODES = {SIGN_IN_EXPIRED: "SIGN_IN_EXPIRED", NOT_SET_UP: "NOT_SET_UP"}
 
 
 def _leg_failure(exc: Exception) -> Optional[str]:
@@ -309,6 +311,18 @@ def run_remote(
     return [settle(entry, trace) for entry, trace in zip(entries, traces)]
 
 
+def gateway_auth_code(exc: GatewayAuthError) -> str:
+    """The one sign-in vs access rule for a gateway auth rejection (tools listing and execute alike):
+    SIGN_IN_EXPIRED / NOT_SET_UP when the profile's Portal sign-in itself failed, else the wire's 403
+    code TOOL_NOT_ALLOWED (an entitlement or policy refusal such as FORBIDDEN), which no retry fixes."""
+    return _AUTH_ENTRY_CODES.get(_leg_failure(exc), "TOOL_NOT_ALLOWED")
+
+
+def _execute_failure_code(exc: ToolGatewayError) -> str:
+    """Never PROVIDER_ERROR for an auth rejection: callers read that as a passing outage."""
+    return gateway_auth_code(exc) if isinstance(exc, GatewayAuthError) else "PROVIDER_ERROR"
+
+
 def _retry_refusal(miss: dict[str, Any], before_send: Optional[Callable[[], Optional[str]]],
                    report_refusal: Optional[Callable[[Any], Optional[str]]]) -> Optional[str]:
     """Why the literal retry of an answered *miss* may not start, checked before it is staged or sent:
@@ -367,7 +381,8 @@ def _execute(connect: Callable[[], Any], planned: list, task_id: Optional[str], 
         return _refused(planned, exc)
     except ToolGatewayError as exc:
         logger.warning("Connector execute for dispatch %s failed (%s): %s", dispatch_id, exc.code, exc)
-        entries = fill_remote_failure(planned, f"The connector gateway request failed: {exc}")
+        entries = fill_remote_failure(planned, f"The connector gateway request failed: {exc}",
+                                      code=_execute_failure_code(exc))
         for entry, trace in zip(entries, traces):
             # Only a failure carrying no gateway answer (no attempt got an HTTP response, or Hermes refused it
             # here first: no origin, no Nous identity yet) says nothing about the account, unless the call's

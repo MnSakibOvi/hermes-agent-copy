@@ -22,7 +22,6 @@ from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, SUBSCRIPTION_REQUIRED, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle,
     SessionRef, Submission, SubscriptionSnapshot)
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
-from gateway.run_watchers_idle import IdleRecovery
 from gateway.session_events import READ_THEN_LOCK_READS, Overtaken, SessionEvents
 from gateway import session_input_cancel, session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
@@ -179,6 +178,7 @@ def _log_drain_failure(task):
     logging.getLogger(__name__).error('Session drain task died: %r', task.exception())
 
 
+
 @contextlib.asynccontextmanager
 async def keyed_turn(table, key, *, queued=None):
     """One FIFO turn per *key*: ``table[key]`` is ``[asyncio.Lock(), holder + waiters]``, created on
@@ -205,7 +205,6 @@ class SessionAuthority:
         self.persistence = persistence
         self.epoch = epoch
         self.sessions = {}
-        self.idle_recovery = IdleRecovery()
         # gateway.detached_workers: verified survivors waiting for their drain, unverified holds waiting
         # for their first re-check, the running re-check per hold, and the sessions whose worker handshake
         # is in flight (set True by a stop a successor follows: the worker is handed on, not Stopped).

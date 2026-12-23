@@ -4305,6 +4305,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     newTab: string
     pluginDisabled: (pluginId: string) => string
     pluginDisabledBody: string
+    pluginDisabledUndo: string
     missingPane: (paneId: string) => string
     editTitle: string
     editHint: string

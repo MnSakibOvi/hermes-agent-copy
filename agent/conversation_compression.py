@@ -3218,11 +3218,7 @@ def _warn_summary_or_aux_fallback(agent: Any) -> None:
 
 
 def _reset_read_dedup_caches(task_id: str, *, session_id: str = "") -> None:
-    """Advance the file-read and skill_view repeat-read dedup to a fresh generation after a boundary.
-    The mtime map is kept: the first read of each unchanged key returns full content compaction may have
-    omitted; later reads return stubs, and stub-hit counters restart at the same boundary (#84857).
-    The computer_use screenshot dedup is session-keyed and forgets its last frame for the same reason.
-    """
+    """Reset file/skill stub hits and the session screenshot after compaction; keep mtimes for fresh reads (#84857)."""
     with contextlib.suppress(Exception):
         from tools.builtin.files.tracking import reset_file_dedup
         reset_file_dedup(task_id)
@@ -4089,6 +4085,9 @@ def compress_context(
             committed_outcome if lifecycle.history_kept or commit.old_session_id else CompressionOutcome("commit_failed"))
         if lifecycle.history_kept:
             _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
+            with contextlib.suppress(Exception):
+                from tools.vision_tools_history_budget import forget_compacted_attachments
+                forget_compacted_attachments(compressed)
             _record_committed_attempt_effect(agent, effect_messages_before, compressed, verbatim_tail, split_status)
         _emit_compression_attempt_telemetry(
             agent, started_at=attempt.started_at, commit_status=lifecycle.commit_status, split_status=split_status,

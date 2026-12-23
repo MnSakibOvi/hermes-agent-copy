@@ -3328,6 +3328,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     queueStuckBody: string
     queueDroppedTitle: string
     queueDroppedBody: string
+    imageAttachmentLimit: (limit: number) => string
     terminalSelectionMissingTitle: string
     terminalSelectionMissingBody: string
     queuedTerminalSelectionExpiredBody: string

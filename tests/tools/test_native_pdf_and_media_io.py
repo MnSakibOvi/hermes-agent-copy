@@ -596,11 +596,11 @@ def test_ooxml_open_zip_enforces_max_member_count(tmp_path: Path, monkeypatch):
 
 
 def test_xlsx_sparse_column_padding_charges_char_budget():
-    from tools.builtin.files.extract import _sheet_rows
+    from tools.builtin.files.extract import _sheet_lines
 
     ns_s = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rows_xml = "".join(f'<row r="{i}"><c r="IV{i}" t="inlineStr"><is><t>x</t></is></c></row>' for i in range(1, 51))
     sheet_xml = f'<worksheet xmlns="{ns_s}"><sheetData>{rows_xml}</sheetData></worksheet>'.encode()
     # 50 rows * 256 cols = ~12,800 tab/cell chars; tiny budget must raise ExtractionError
     with pytest.raises(ExtractionError, match="safe output size limit"):
-        _sheet_rows(sheet_xml, [], char_budget=[2000])
+        _sheet_lines(sheet_xml, [], char_budget=[2000])

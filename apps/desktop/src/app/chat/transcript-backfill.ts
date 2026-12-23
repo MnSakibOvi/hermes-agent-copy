@@ -22,6 +22,7 @@ import {
   dropReceiptTurnsThePageHolds,
   swapPageRowsCutByTheBoundaryForLiveCopy
 } from '@/app/chat/transcript-receipt-turns'
+import { optimisticSend } from '@/app/session/hooks/use-session-actions/optimistic-user-dedup'
 import { transcriptRowIds } from '@/app/session/hooks/use-session-actions/pending-turn-identity'
 import { getOlderSessionMessages, getSessionMessages, type ProfileScope } from '@/hermes'
 import { type ChatMessage, chatMessageText, heldSubmissionIds, toChatMessages } from '@/lib/chat-messages'
@@ -107,7 +108,7 @@ function retiredOptimisticUserIndices(existing: ChatMessage[], olderPage: ChatMe
   }
 
   existing.forEach((message, index) => {
-    if (message.role === 'user' && message.rowId === undefined && storedSubmissions.has(message.id)) {
+    if (message.role === 'user' && message.rowId === undefined && storedSubmissions.has(optimisticSend(message))) {
       retired.add(index)
     }
   })
@@ -471,12 +472,30 @@ interface StoredRowSlot {
 /** A running turn has no receipt yet. When the page stores its send, drop that live prompt and
  *  everything trailing it from the grafted window so the pending-turn reconcilers every caller
  *  runs next see the same boundary as the short-chat path and re-attach live streams and queued
- *  follow-ups in order. */
+ *  follow-ups in order. A mid-turn send opens no turn: only its bubble and the narration the page
+ *  holds go, since a `/btw` answer or newer narration below it may be stored nowhere. */
 function withoutLiveTurnsThePageStores(trailing: ChatMessage[], page: ChatMessage[]): ChatMessage[] {
   const stored = new Set(page.flatMap(message => heldSubmissionIds(message).map(id => `user-${id}`)))
   const start = trailing.findIndex(message => message.role === 'user' && stored.has(message.id))
+  const kept = start < 0 ? trailing : trailing.slice(0, start)
+  const isStoredSend = (message: ChatMessage) => message.role === 'user' && stored.has(optimisticSend(message))
+  const sent = kept.findIndex(isStoredSend)
 
-  return start < 0 ? trailing : trailing.slice(0, start)
+  if (sent < 0) {
+    return kept
+  }
+
+  const send = optimisticSend(kept[sent])
+  const prompt = page.findIndex(message => heldSubmissionIds(message).some(id => `user-${id}` === send))
+  const saved = page.slice(prompt + 1).map(message => (message.role === 'assistant' ? chatMessageText(message) : ''))
+
+  const isSavedNarration = (message: ChatMessage) => {
+    const text = message.role === 'assistant' && message.interim ? chatMessageText(message).trim() : ''
+
+    return text !== '' && saved.some(stored => stored.includes(text))
+  }
+
+  return kept.filter((message, index) => index < sent || !(isStoredSend(message) || isSavedNarration(message)))
 }
 
 /** Without a named final row, partial/live bubbles may still hold an uncommitted suffix. */
@@ -489,6 +508,25 @@ function isAddressedByItsFinalRow(message: ChatMessage): boolean {
     message.persistedTurn?.final_assistant_row_id !== undefined ||
     (message.durableComplete !== false && message.persistedTurn?.complete !== false)
   )
+}
+
+/**
+ * Each stored row's place: the lowest stored id at or after it in its own list, then how far in
+ * front of that id it sits. Both lists arrive in transcript order, but a compaction re-saves an
+ * earlier message under a newer id, so the row's own id would sort it below its own answer.
+ */
+function transcriptPlaces(messages: ChatMessage[]): Map<number, [lowest: number, ahead: number]> {
+  const places = new Map<number, [number, number]>()
+  let place: [number, number] = [Infinity, 0]
+
+  for (const { rowId } of messages.toReversed()) {
+    if (rowId !== undefined) {
+      place = rowId < place[0] ? [rowId, 0] : [place[0], place[1] + 1]
+      places.set(rowId, place)
+    }
+  }
+
+  return places
 }
 
 /**
@@ -539,6 +577,10 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
     )
   }
 
+  const windowPlaces = transcriptPlaces(previous)
+  const pagePlaces = transcriptPlaces(refreshedTail)
+  const placeOf = (rowId: number) => pagePlaces.get(rowId) ?? windowPlaces.get(rowId) ?? [rowId, 0]
+
   const byRowId = new Map<number, StoredRowSlot>()
   // Local notices of a dropped turn, keyed by the page row they precede.
   const anchored = new Map<number, ChatMessage[]>()
@@ -551,7 +593,9 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
       return false
     }
 
-    anchored.set(slot, [...(anchored.get(slot) ?? []), message])
+    if (windowKeepsUnstoredRow(message)) {
+      anchored.set(slot, [...(anchored.get(slot) ?? []), message])
+    }
 
     return true
   }
@@ -620,8 +664,17 @@ function mergeOverlappingTail(previous: ChatMessage[], refreshedTail: ChatMessag
   const refreshedTrailing = place(freshRows, true)
 
   const stored = [...byRowId.entries()]
-    .sort((left, right) => left[0] - right[0])
-    .flatMap(([rowId, { leading, message }]) => [...leading, ...(anchored.get(rowId) ?? []), message])
+    .sort(([left], [right]) => {
+      const [leftLowest, leftAhead] = placeOf(left)
+      const [rightLowest, rightAhead] = placeOf(right)
+
+      return leftLowest - rightLowest || rightAhead - leftAhead
+    })
+    .flatMap(([rowId, { leading, message }]) => [
+      ...leading,
+      ...withoutLiveTurnsThePageStores(anchored.get(rowId) ?? [], refreshedTail),
+      message
+    ])
 
   const previousTrailing = withoutLiveTurnsThePageStores(rawPreviousTrailing, [...stored, ...refreshedTrailing])
 
@@ -735,6 +788,16 @@ function cutsReplyItReplaces(page: ChatMessage[], previous: ChatMessage[]): bool
   )
 }
 
+/** The oldest send the window has no stored id for. */
+function oldestUnsavedSend(previous: ChatMessage[]): string | undefined {
+  return previous.find(message => message.role === 'user' && message.rowId === undefined)?.id
+}
+
+/** Whether the page holds the stored copy of `send`. */
+function holdsStoredSend(page: ChatMessage[], send: string | undefined): boolean {
+  return page.some(message => heldSubmissionIds(message).some(id => `user-${id}` === send))
+}
+
 /**
  * A refresh begins at the newest persisted row. A tool-heavy turn can fill
  * that page entirely, putting its first durable row after the rendered
@@ -764,10 +827,19 @@ export async function extendRefreshPageToOverlap(
   const sharesPrevious = (messages: ChatMessage[]) =>
     messages.some(message => message.rowId !== undefined && previousRowIds.has(message.rowId))
 
-  let shared = sharesPrevious(refreshedTail)
+  // A page that starts inside an unsaved send's own turn draws its answer without its prompt, so the
+  // window's prompt would land below it: read back to the stored copy.
+  const send = oldestUnsavedSend(previous)
+  const placesSend = (page: ChatMessage[]) => send === undefined || holdsStoredSend(page, send)
 
-  if (shared && !cutsReplyItReplaces(refreshedTail, previous)) {
-    return refreshedTail
+  let shared = sharesPrevious(refreshedTail)
+  // The shortest read that overlaps the window; kept when no older page holds the send either.
+  let overlap = shared && !cutsReplyItReplaces(refreshedTail, previous) ? refreshedTail : undefined
+  // The shortest read that holds the send, for a window no page overlaps (a new segment renumbers every row).
+  let sendOnly: ChatMessage[] | undefined
+
+  if (overlap && placesSend(refreshedTail)) {
+    return overlap
   }
 
   const oldestPrevious = Math.min(...previousRowIds)
@@ -790,8 +862,16 @@ export async function extendRefreshPageToOverlap(
     extended = [...older, ...extended]
     shared ||= sharesPrevious(older)
 
+    if (holdsStoredSend(older, send)) {
+      sendOnly ??= extended
+    }
+
     if (shared && !cutsReplyItReplaces(extended, previous)) {
-      return extended
+      overlap ??= extended
+
+      if (placesSend(extended)) {
+        return extended
+      }
     }
 
     if (!shared && older.some(message => message.rowId !== undefined && message.rowId < oldestPrevious)) {
@@ -799,7 +879,7 @@ export async function extendRefreshPageToOverlap(
     }
   }
 
-  return shared ? extended : refreshedTail
+  return overlap ?? (shared ? extended : (sendOnly ?? refreshedTail))
 }
 
 export interface BackfillRequest {

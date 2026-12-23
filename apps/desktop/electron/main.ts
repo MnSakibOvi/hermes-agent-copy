@@ -45,6 +45,9 @@ import {
 } from 'electron'
 import type { BrowserWindowConstructorOptions, Session } from 'electron'
 
+// Relative, not `@hermes/shared`: esbuild bundles electron/ without tsconfig paths.
+import { isAgentToolsOnlyConnection } from '../../shared/src/connection-role'
+
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
 import { ExpectedApiNotFound } from './api-expected-404'
 import {
@@ -218,6 +221,8 @@ import {
   reuseMatchingPrimaryRemoteBackend,
   reuseMatchingPrimarySshBackend,
   rosterSourceKind,
+  sameSshRouteTarget,
+  sameSshTarget,
   setConnectionLaunchMode,
   setLastUsedConnection,
   setPrimaryConnection,
@@ -397,6 +402,7 @@ import {
   assertManagedUpdatePreflightClear,
   executeManagedRemoteUpdate,
   fenceManagedSshBootstrapPublication,
+  isManagedSshSourceObsoleteError,
   joinManagedUpdatesForApply,
   ManagedConnectionUpdateGate,
   managedSshDrainBlocker,
@@ -7835,6 +7841,61 @@ function writeDesktopConnectionsRegistry(...args: Parameters<typeof gatewayConne
   _nativeTokenCache.forgetMemory()
 }
 
+/** Persist the host's tool-only annotation (probe-derived) and publish the registry change. */
+async function setConnectionAgentToolsOnly(
+  connectionId: string,
+  value: boolean,
+  expected?: RegistryConnection
+): Promise<boolean> {
+  let matched = false
+  const changed = gatewayConnectionsStore.mutate(current => {
+    const existing = current.connections.find(c => c.id === connectionId)
+
+    if (!existing || existing.kind !== 'ssh' || (expected && !sameSshRouteTarget(existing, expected))) {
+      return null
+    }
+
+    matched = true
+
+    if ((existing.agentToolsOnly === true) === value) {
+      return null
+    }
+
+    // Edit the stored row under the store lock: keeping token/ownerTokens and
+    // any concurrent target edit another writer made while the probe was in flight.
+    const entry = { ...existing, ...(value ? { agentToolsOnly: true } : {}) }
+    if (!value) {
+      delete entry.agentToolsOnly
+    }
+
+    let next = upsertConnection(current, entry)
+
+    if (value) {
+      // A tool-only host is not a gateway: never leave primary/last-used pointing at it.
+      const newPrimary = current.primary === existing.id ? LOCAL_CONNECTION_ID : current.primary
+      next = {
+        ...next,
+        primary: newPrimary,
+        ...(current.lastUsed === existing.id ? { lastUsed: newPrimary } : {})
+      }
+    }
+
+    return next
+  })
+
+  if (!matched) {
+    return false
+  }
+
+  if (changed) {
+    await stopRegistryConnectionBackends(connectionId).finally(() => evictConnectionCaches(connectionId))
+    // Becoming tool-only is a dispose-without-redial transition; clearing it can redial.
+    broadcastConnectionsChanged({ connectionId, reason: value ? 'tool-only' : 'updated' })
+  }
+
+  return true
+}
+
 /**
  * Renderer-facing view of a registry entry: token bytes never cross the IPC
  * boundary — the renderer gets a preview + set flag, mirroring
@@ -7919,7 +7980,11 @@ async function saveRegistryConnection(input: any = {}) {
         })
       : input.headers
 
-  const merged = mergeConnectionInput({ ...input, token, headers }, existing)
+  // The tool-only annotation is probe-owned; a normal save payload never sets or
+  // clears it. Same-target edits inherit the stored row's verdict; moving to a
+  // new target drops it in mergeConnectionInput's target comparison below.
+  const { agentToolsOnly: _ignoredToolOnly, ...connectionInput } = input
+  const merged = mergeConnectionInput({ ...connectionInput, token, headers }, existing)
   const entry = normalizeConnectionInput(merged, registry)
 
   // The gateway's machine-sync ids ride an edit that keeps the machine's address.
@@ -7967,20 +8032,81 @@ async function saveRegistryConnection(input: any = {}) {
 const desktopProfilePreferences = createDesktopProfilePreferences(DESKTOP_PROFILE_CONFIG_PATH, {
   validateRoute: validateDesktopProfileRoute,
   onDefaultChanged: (route, change) => {
+    const exposed = route ? usableDefaultProfileRoute(route) : null
+
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.webContents.isDestroyed()) {
-        win.webContents.send('hermes:profile:default:changed', route, change)
+        win.webContents.send('hermes:profile:default:changed', exposed, change)
       }
     }
   }
 })
 
 function validateDesktopProfileRoute(route: DesktopProfileRoute) {
-  if (
-    route.connectionId &&
-    !readDesktopConnectionsRegistry().connections.some((source: { id: string }) => source.id === route.connectionId)
-  ) {
-    throw new Error(`No connection with id "${route.connectionId}".`)
+  if (route.connectionId) {
+    const source = readDesktopConnectionsRegistry().connections.find(
+      (entry: { id: string }) => entry.id === route.connectionId
+    )
+
+    if (!source) {
+      throw new Error(`No connection with id "${route.connectionId}".`)
+    }
+
+    if (isAgentToolsOnlyConnection(source)) {
+      throw new Error(
+        `"${source.label || source.id}" is an SSH machine saved for agent tools only; it cannot be the default gateway.`
+      )
+    }
+  }
+}
+
+/** A saved default is usable only while its registry row still exists and is a gateway. */
+function usableDefaultProfileRoute(route: DesktopProfileRoute | null) {
+  if (!route) {
+    return null
+  }
+
+  if (route.connectionId) {
+    const source = readDesktopConnectionsRegistry().connections.find(
+      (entry: { id: string }) => entry.id === route.connectionId
+    )
+
+    if (!source || isAgentToolsOnlyConnection(source)) {
+      return null
+    }
+  }
+
+  return route
+}
+
+function connectionIsToolOnlyNow(connectionId: string): boolean {
+  const current = readDesktopConnectionsRegistry().connections.find(connection => connection.id === connectionId)
+
+  return Boolean(current && isAgentToolsOnlyConnection(current))
+}
+
+function assertManagedSshSourceCurrent(source: any): void {
+  const current = readDesktopConnectionsRegistry().connections.find(connection => connection.id === source?.id)
+  const label = source?.label || source?.id || 'connection'
+
+  if (!current) {
+    throw managedSshSourceObsoleteError(`Connection "${label}" was removed during the managed update.`)
+  }
+
+  if (isAgentToolsOnlyConnection(current)) {
+    const error: any = managedSshSourceObsoleteError(
+      `"${current.label || label}" is an SSH machine saved for agent tools only; it does not run a Hermes gateway. Retest it in Settings → Machines if Hermes was installed later.`
+    )
+
+    error.kind = 'tool-only'
+    throw error
+  }
+
+  const expected = sshBootstrapRouteKey(source)
+  const actual = sshBootstrapRouteKey(current)
+
+  if (!expected || !actual || expected !== actual) {
+    throw managedSshSourceObsoleteError(`Connection "${current.label || label}" changed during the managed update; try again.`)
   }
 }
 
@@ -8615,6 +8741,115 @@ async function effectiveSshConfigFingerprint(sshConfig) {
   return crypto.createHash('sha256').update(output).digest('hex')
 }
 
+function sshDiscoveryTarget(config: any) {
+  const normalized = normalizeSshConfig({
+    mode: 'ssh',
+    host: config?.host,
+    user: config?.user,
+    port: config?.port,
+    remoteHermesPath: config?.remoteHermesPath
+  })
+
+  return normalized
+    ? {
+        host: normalized.host || '',
+        user: normalized.user || '',
+        port: normalized.port ?? 22,
+        remoteHermesPath: normalized.remoteHermesPath || ''
+      }
+    : null
+}
+
+function managedSshSourceObsoleteError(message: string): Error {
+  const error: any = new Error(message)
+  error.code = 'managed-ssh-source-obsolete'
+  return error
+}
+
+function sshBootstrapRouteKey(config: any): null | string {
+  const normalized = normalizeSshConfig({
+    mode: 'ssh',
+    host: config?.host,
+    user: config?.user,
+    port: config?.port,
+    keyPath: config?.keyPath,
+    remoteHermesPath: config?.remoteHermesPath,
+    remoteProfile: config?.remoteProfile
+  })
+
+  return normalized
+    ? JSON.stringify([
+        normalized.host || '',
+        normalized.user || '',
+        normalized.port ?? 22,
+        normalized.keyPath || '',
+        normalized.remoteHermesPath || '',
+        normalized.remoteProfile || ''
+      ])
+    : null
+}
+
+function assertSshDiscoveryEligible(target: any): void {
+  if (!target) {
+    return
+  }
+
+  const match = readDesktopConnectionsRegistry().connections.find(
+    connection =>
+      connection.kind === 'ssh' &&
+      isAgentToolsOnlyConnection(connection) &&
+      sameSshTarget(connection, target)
+  )
+
+  if (!match) {
+    return
+  }
+
+  const error: any = new Error(
+    `"${match.label || match.id}" is an SSH machine saved for agent tools only; it does not run a Hermes gateway. Retest it in Settings → Machines if Hermes was installed later.`
+  )
+
+  error.kind = 'tool-only'
+  error.code = 'managed-ssh-source-obsolete'
+  throw error
+}
+
+function assertSshBootstrapTargetEligible(metadata: any, sshConfig: any, discoveryTarget: any): void {
+  const registryId = String(metadata?.registryConnectionId || '').trim()
+
+  if (!registryId) {
+    assertSshDiscoveryEligible(discoveryTarget)
+    return
+  }
+
+  const current = readDesktopConnectionsRegistry().connections.find(connection => connection.id === registryId)
+
+  if (!current || current.kind !== 'ssh') {
+    throw managedSshSourceObsoleteError(`Connection "${registryId}" was removed or changed while connecting.`)
+  }
+
+  if (isAgentToolsOnlyConnection(current)) {
+    const error: any = new Error(
+      `"${current.label || current.id}" is an SSH machine saved for agent tools only; it does not run a Hermes gateway. Retest it in Settings → Machines if Hermes was installed later.`
+    )
+
+    error.kind = 'tool-only'
+    error.code = 'managed-ssh-source-obsolete'
+    throw error
+  }
+
+  const expected = sshBootstrapRouteKey(sshConfig)
+  const actual = sshBootstrapRouteKey(current)
+
+  if (!expected || !actual || expected !== actual) {
+    throw managedSshSourceObsoleteError(
+      `Connection "${current.label || registryId}" changed while connecting; refusing to use the stale target.`
+    )
+  }
+
+  assertSshDiscoveryEligible(discoveryTarget)
+}
+
 async function bootstrapSshConnection(
   profile,
   sshConfig,
@@ -8623,17 +8858,28 @@ async function bootstrapSshConnection(
   resolvedEffectiveFingerprint?,
   metadata: any = {}
 ) {
+  const baseMetadata = metadata || {}
+  const discoveryTarget = sshDiscoveryTarget(sshConfig)
+  const enrichedMetadata = {
+    ...baseMetadata,
+    discoveryTarget,
+    primaryBackendRole:
+      baseMetadata.primaryBackendRole === true ||
+      baseMetadata.primaryRegistryScope === true ||
+      baseMetadata.managedScope === 'primary'
+  }
   const scope = sshScopeKey(profile)
   const reuseToken = decryptDesktopSecret(sshReuseTokenEnvelope(reuseSource, sshOwnershipKey(profile)))
   const effectiveConfigFingerprint = resolvedEffectiveFingerprint || (await effectiveSshConfigFingerprint(sshConfig))
+  assertSshBootstrapTargetEligible(enrichedMetadata, sshConfig, discoveryTarget)
   const resolvedConfig = { ...sshConfig, effectiveConfigFingerprint }
   const fingerprint = sshConfigFingerprint(scope, resolvedConfig)
 
   return sshBootstrapCoordinator.start(
     scope,
     fingerprint,
-    lease => bootstrapSshConnectionInner(profile, resolvedConfig, reuseToken, source, metadata, fingerprint, lease),
-    metadata
+    lease => bootstrapSshConnectionInner(profile, resolvedConfig, reuseToken, source, enrichedMetadata, fingerprint, lease),
+    enrichedMetadata
   )
 }
 
@@ -8800,6 +9046,8 @@ async function sshBootstrapConnection(result, source, hostLabel) {
 }
 
 async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, source, metadata, fingerprint, lease) {
+  const discoveryTarget = metadata.discoveryTarget || sshDiscoveryTarget(sshConfig)
+  assertSshBootstrapTargetEligible(metadata, sshConfig, discoveryTarget)
   const scope = sshScopeKey(profile)
   const hostLabel = sshConfig.user ? `${sshConfig.user}@${sshConfig.host}` : sshConfig.host
   const existing = sshConnections.get(scope)
@@ -8881,6 +9129,7 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
 
   await fenceManagedSshBootstrapPublication({
     assertCanPublish: () => {
+      assertSshBootstrapTargetEligible(metadata, sshConfig, discoveryTarget)
       if (metadata.registryConnectionId) {
         managedConnectionUpdateGate.assertCanDial(
           metadata.registryConnectionId,
@@ -8889,6 +9138,7 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
       }
     },
     publish: () => {
+      assertSshBootstrapTargetEligible(metadata, sshConfig, discoveryTarget)
       // An attached gateway hands out no reusable token: tickets are minted per request.
       if (!result.gateway) {
         persistSshConnectionToken(profile, source, result.token, metadata.registryConnectionId)
@@ -8924,6 +9174,8 @@ async function bootstrapSshConnectionInner(profile, sshConfig, reuseToken, sourc
         // per-profile pools also use bare keys. Only startHermes' explicit call
         // site may label a registry-qualified SSH scope as the primary backend.
         primaryRegistryScope: metadata.primaryRegistryScope === true,
+        primaryBackendRole: metadata.primaryBackendRole === true || metadata.primaryRegistryScope === true,
+        discoveryTarget,
         ...(result.gateway
           ? { gateway: result.gateway, unregisterGatewayTickets: registerRemoteGatewayTickets(result.baseUrl, result.gateway.endpoint, result.gateway.tickets) }
           : {})
@@ -9051,6 +9303,7 @@ async function resolveRemoteBackend(
         managedScope: 'primary',
         managedUpdateCorrelation: managedPrimary.correlationId,
         primaryRegistryScope: true,
+        primaryBackendRole: true,
         registryConnectionId: source.id
       }
     )
@@ -9094,6 +9347,7 @@ async function resolveRemoteBackend(
         managedScope: options.primary ? 'primary' : options.poolKey ? 'pool' : 'transient',
         poolKey: options.poolKey || '',
         primaryRegistryScope: options.primary === true && Boolean(route.connectionId),
+        primaryBackendRole: options.primary === true,
         registryConnectionId: route.connectionId || ''
       }
     )
@@ -9164,7 +9418,9 @@ function registryPrimaryIsRemote() {
     const registry = readDesktopConnectionsRegistry()
     const entry = registry.connections.find(c => c.id === registry.primary)
 
-    return Boolean(entry && (entry.kind === 'remote' || entry.kind === 'cloud' || entry.kind === 'ssh'))
+    return Boolean(
+      entry && !isAgentToolsOnlyConnection(entry) && (entry.kind === 'remote' || entry.kind === 'cloud' || entry.kind === 'ssh')
+    )
   } catch {
     return false
   }
@@ -9439,8 +9695,30 @@ function sendConnectionApplied() {
 // scoped to that connection. Without this, a removed remote/cloud source keeps
 // its renderer WebSocket open and streaming as a ghost, and an edited one
 // keeps talking to the OLD endpoint indefinitely.
-function broadcastConnectionsChanged(payload: { connectionId: string; reason: 'removed' | 'saved' | 'updated' }) {
+function broadcastConnectionsChanged(payload: { connectionId: string; reason: 'removed' | 'saved' | 'tool-only' | 'updated' }) {
   sendToEveryWindow(BrowserWindow.getAllWindows(), 'hermes:connections:changed', payload)
+
+  // Registry eligibility changes can retire or restore the saved default.
+  // Republish the effective default so open renderers drop a default that
+  // became tool-only instead of sending generic New Session to the refused row.
+  const savedDefault = desktopProfilePreferences.getDefault()
+  const exposedDefault = usableDefaultProfileRoute(savedDefault)
+
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) {
+      continue
+    }
+
+    const { webContents } = win
+
+    if (webContents && !webContents.isDestroyed()) {
+      webContents.send(
+        'hermes:profile:default:changed',
+        exposedDefault,
+        exposedDefault ? 'renamed' : 'removed'
+      )
+    }
+  }
 }
 
 // The profile the primary (window) backend was actually LAUNCHED as. Pinned by
@@ -9652,6 +9930,12 @@ async function ensureRegistryBackend(
 
   if (!source) {
     throw new Error(`No connection with id "${id}".`)
+  }
+
+  if (isAgentToolsOnlyConnection(source)) {
+    throw new Error(
+      `"${source.label || id}" is an SSH machine saved for agent tools only; it does not run a Hermes gateway. Retest it in Settings → Machines if Hermes was installed later.`
+    )
   }
 
   if (source.kind === 'ssh') {
@@ -10142,6 +10426,7 @@ function remoteUpdateTargetFromState(state): RemoteUpdateTarget {
 async function openManagedSshUpdateTransport(
   source
 ): Promise<{ close: () => Promise<void>; target: RemoteUpdateTarget }> {
+  assertManagedSshSourceCurrent(source)
   const config = managedSshConfig(source)
 
   if (!config) {
@@ -10156,6 +10441,7 @@ async function openManagedSshUpdateTransport(
   await ssh.open()
 
   try {
+    assertManagedSshSourceCurrent(source)
     const platform: any = await detectRemotePlatform(ssh, config.remoteHermesPath || '')
 
     if (platform.os === 'Windows') {
@@ -10271,6 +10557,7 @@ async function drainManagedSshScope(scope) {
 async function updateManagedSshConnection(source, correlationId) {
   const sourceSnapshot = { ...source }
   const scopes = await captureManagedSshScopes(sourceSnapshot)
+  assertManagedSshSourceCurrent(sourceSnapshot)
   const blocker = managedSshDrainBlocker(scopes)
 
   if (blocker) {
@@ -10278,9 +10565,11 @@ async function updateManagedSshConnection(source, correlationId) {
   }
 
   let ephemeral: null | { close: () => Promise<void>; target: RemoteUpdateTarget } = null
+  let launchIntent = false
   let launchAttempted = false
   const firstState = scopes.find(scope => scope.state)?.state
 
+  assertManagedSshSourceCurrent(sourceSnapshot)
   const target = firstState
     ? remoteUpdateTargetFromState(firstState)
     : (ephemeral = await openManagedSshUpdateTransport(sourceSnapshot)).target
@@ -10292,12 +10581,21 @@ async function updateManagedSshConnection(source, correlationId) {
     preflightRemote: () => assertManagedUpdatePreflightClear(target, correlationId),
     drainScope: drainManagedSshScope,
     updateRemote: () =>
-      executeManagedRemoteUpdate(target, correlationId, {}, async () => {
-        markManagedSshRecoveryLaunching(source.id, correlationId)
-        launchAttempted = true
-      }),
+      executeManagedRemoteUpdate(
+        target,
+        correlationId,
+        {},
+        async () => {
+          launchAttempted = true
+        },
+        async () => {
+          assertManagedSshSourceCurrent(sourceSnapshot)
+          markManagedSshRecoveryLaunching(source.id, correlationId)
+          launchIntent = true
+        }
+      ),
     awaitRestoreClearance: () =>
-      waitForManagedRemoteClearance(target, correlationId, { requireTerminal: launchAttempted }),
+      waitForManagedRemoteClearance(target, correlationId, { requireTerminal: launchAttempted || launchIntent }),
     closeTransports: async () => {
       const transports = new Set<any>(
         scopes
@@ -10312,7 +10610,9 @@ async function updateManagedSshConnection(source, correlationId) {
         await ephemeral.close()
       }
     },
-    restoreScope: scope => {
+    restoreScope: async scope => {
+      assertManagedSshSourceCurrent(sourceSnapshot)
+
       if (scope.unsafeDrainFailure) {
         if (!scope.forwardRestored) {
           throw new Error(`The original ${scope.profile} SSH forward could not be restored safely.`)
@@ -10324,14 +10624,16 @@ async function updateManagedSshConnection(source, correlationId) {
       const scopedSource = scope.reuseToken
         ? { ...sourceSnapshot, ownerTokens: undefined, token: encryptDesktopSecret(scope.reuseToken) }
         : sourceSnapshot
+      const restored = scope.primary
+        ? await restoreManagedPrimarySshBackend(scopedSource, scope.profile, correlationId)
+        : scope.registryScoped
+          ? await ensureManagedSshBackend(scopedSource, scope.profile, correlationId)
+          : await ensureManagedSshBackendAtKey(scopedSource, scope.profile, scope.key, correlationId, 'profile')
+      // The row may be removed/retargeted while the restore dial was awaiting;
+      // never treat that stale restore as the current route.
+      assertManagedSshSourceCurrent(sourceSnapshot)
 
-      if (scope.primary) {
-        return restoreManagedPrimarySshBackend(scopedSource, scope.profile, correlationId)
-      }
-
-      return scope.registryScoped
-        ? ensureManagedSshBackend(scopedSource, scope.profile, correlationId)
-        : ensureManagedSshBackendAtKey(scopedSource, scope.profile, scope.key, correlationId, 'profile')
+      return restored
     },
     prepareRecovery: async () => persistManagedSshRecovery(sourceSnapshot, correlationId, scopes),
     completeRecovery: async () => clearManagedSshRecovery(source.id, correlationId),
@@ -10356,6 +10658,14 @@ async function recoverManagedSshUpdate(record) {
     let transport: null | { close: () => Promise<void>; target: RemoteUpdateTarget } = null
 
     try {
+      if (connectionIsToolOnlyNow(connectionId)) {
+        clearManagedSshRecovery(connectionId, record.correlationId)
+        sshRememberLog(`[ssh-update] skipped recovery for ${connectionId}: connection is now agent tools only`)
+
+        return
+      }
+
+      assertManagedSshSourceCurrent(record.source)
       transport = await openManagedSshUpdateTransport(record.source)
 
       const { attempts, disposition, results } = await recoverManagedSshScopes<any>({
@@ -10369,18 +10679,27 @@ async function recoverManagedSshUpdate(record) {
           await transport!.close()
           transport = null
         },
-        restoreScope: scope =>
-          scope.kind === 'primary'
-            ? restoreManagedPrimarySshBackend(record.source, scope.profile, recoveryCorrelation)
+        restoreScope: async scope => {
+          assertManagedSshSourceCurrent(record.source)
+          const restored = scope.kind === 'primary'
+            ? await restoreManagedPrimarySshBackend(record.source, scope.profile, recoveryCorrelation)
             : scope.kind === 'legacy'
-              ? ensureManagedSshBackendAtKey(record.source, scope.profile, scope.key, recoveryCorrelation, 'profile')
-              : ensureManagedSshBackend(record.source, scope.profile, recoveryCorrelation),
+              ? await ensureManagedSshBackendAtKey(record.source, scope.profile, scope.key, recoveryCorrelation, 'profile')
+              : await ensureManagedSshBackend(record.source, scope.profile, recoveryCorrelation)
+          assertManagedSshSourceCurrent(record.source)
+
+          return restored
+        },
         completeRecovery: async () => clearManagedSshRecovery(connectionId, record.correlationId),
         recordFailedAttempt: async next => recordManagedSshRecoveryAttempt(connectionId, record.correlationId, next)
       })
 
       const unrestored = record.scopes
-        .filter((_scope, index) => results[index]?.status === 'rejected')
+        .filter((_scope, index) => {
+          const result = results[index]
+
+          return result?.status === 'rejected' && !isManagedSshSourceObsoleteError(result.reason)
+        })
         .map(scope => scope.profile)
 
       if (disposition === 'complete') {
@@ -10400,9 +10719,16 @@ async function recoverManagedSshUpdate(record) {
         )
       }
     } catch (error: any) {
-      sshRememberLog(
-        `[ssh-update] durable recovery for ${connectionId} remains pending: ${String(error?.message || error)}`
-      )
+      if (isManagedSshSourceObsoleteError(error)) {
+        clearManagedSshRecovery(connectionId, record.correlationId)
+        sshRememberLog(
+          `[ssh-update] cleared obsolete recovery for ${connectionId}: ${String(error?.message || error)}`
+        )
+      } else {
+        sshRememberLog(
+          `[ssh-update] durable recovery for ${connectionId} remains pending: ${String(error?.message || error)}`
+        )
+      }
     } finally {
       if (transport) {
         await transport.close().catch(() => undefined)
@@ -10425,21 +10751,106 @@ async function resumeManagedSshRecoveries() {
 // called when the connection is removed from the registry.
 async function stopRegistryConnectionBackends(connectionId) {
   const prefix = backendScopePrefix(connectionId)
+  const beforeRegistry = readDesktopConnectionsRegistry()
+  const beforeSource = beforeRegistry.connections.find(connection => connection.id === connectionId)
+  const sourceTarget = beforeSource?.kind === 'ssh' ? sshDiscoveryTarget(beforeSource) : null
+  const matchesRetiredTarget = (target: any) => Boolean(sourceTarget && target && sameSshTarget(sourceTarget, target))
+  const activeEntries = [...sshBootstrapCoordinator.active]
+  const ownedActive = activeEntries.filter(
+    entry =>
+      String(entry.scope).startsWith(prefix) ||
+      entry.metadata?.registryConnectionId === connectionId ||
+      matchesRetiredTarget(entry.metadata?.discoveryTarget)
+  )
+  const ownedActiveScopes = new Set(ownedActive.map(entry => String(entry.scope)))
+  const poolKeys = new Set<string>()
 
   for (const key of [...backendPool.keys()]) {
-    if (String(key).startsWith(prefix)) {
-      stopPoolBackend(key)
+    const state = sshConnections.get(key)
+
+    if (
+      String(key).startsWith(prefix) ||
+      state?.registryConnectionId === connectionId ||
+      matchesRetiredTarget(state?.discoveryTarget) ||
+      ownedActiveScopes.has(String(key))
+    ) {
+      poolKeys.add(String(key))
     }
   }
 
+  for (const key of poolKeys) {
+    await stopPoolBackend(key)
+  }
+
   const sshScopes = new Set([
-    ...[...sshConnections.keys()].filter(scope => String(scope).startsWith(prefix)),
-    ...[...sshBootstrapCoordinator.active].map(entry => entry.scope).filter(scope => String(scope).startsWith(prefix))
+    ...[...sshConnections.entries()]
+      .filter(
+        ([scope, state]) =>
+          String(scope).startsWith(prefix) ||
+          state.registryConnectionId === connectionId ||
+          matchesRetiredTarget(state.discoveryTarget) ||
+          ownedActiveScopes.has(String(scope))
+      )
+      .map(([scope]) => String(scope)),
+    ...ownedActiveScopes
   ])
+
+  const hadPrimary =
+    [...sshScopes].some(scope => {
+      const state = sshConnections.get(scope)
+
+      return (
+        Boolean(state) &&
+        (state.registryConnectionId === connectionId || matchesRetiredTarget(state.discoveryTarget)) &&
+        (state.primaryBackendRole === true || state.primaryRegistryScope === true)
+      )
+    }) ||
+    ownedActive.some(
+      entry =>
+        (entry.metadata?.registryConnectionId === connectionId ||
+          matchesRetiredTarget(entry.metadata?.discoveryTarget)) &&
+        (entry.metadata?.primaryBackendRole === true || entry.metadata?.primaryRegistryScope === true)
+    )
+
+  const movePinnedWindows = (registry: any) => {
+    // A window pinned to a removed/tool-only row must re-dial an eligible route
+    // on its next request, never keep asking for the undialable connection id.
+    for (const [webContentsId, route] of windowConnectionRoutes.entries()) {
+      if (route.connectionId !== connectionId) {
+        continue
+      }
+
+      const next = appliedPrimaryWindowRoute(registry, route.profile)
+      windowConnectionRoutes.set(webContentsId, {
+        connectionId: next.connectionId,
+        profile: next.profile,
+        registryScoped: next.connectionId !== null
+      })
+      void resetPreviewReach(webContentsId)
+    }
+  }
+
+  // Republish the fallback route BEFORE awaiting teardown, so a renderer
+  // reacting immediately to the tool-only event never asks main for the
+  // retired id through its now-stale window route.
+  if (!beforeSource || isAgentToolsOnlyConnection(beforeSource)) {
+    movePinnedWindows(beforeRegistry)
+  }
 
   await Promise.all(
     [...sshScopes].map(scope => sshBootstrapCoordinator.cancelAndWait(scope, () => teardownSshConnection(scope)))
   )
+
+  const registry = readDesktopConnectionsRegistry()
+  const source = registry.connections.find(connection => connection.id === connectionId)
+
+  if (hadPrimary) {
+    backendConnectionState.invalidate()
+  }
+
+  if (!source || isAgentToolsOnlyConnection(source)) {
+    movePinnedWindows(registry)
+  }
 }
 
 interface PoolEntry { connectionPromise: Promise<any> | null; remoteBaseUrl: string | null }
@@ -12593,7 +13004,7 @@ function createWindow(bootRenderer?: { index: string; missing: string[] } | null
   const createdMainWindow = mainWindow
   minimizeToTray.registerWindow(createdMainWindow, { closeToTray: true })
   registerChatWindow(createdMainWindow)
-  const defaultRoute = desktopProfilePreferences.getDefault()
+  const defaultRoute = usableDefaultProfileRoute(desktopProfilePreferences.getDefault())
 
   if (defaultRoute) {
     recordWindowConnectionRoute(mainWindow.webContents, {
@@ -13484,25 +13895,39 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, c
     : []
 
   const currentRegistry = readDesktopConnectionsRegistry()
+  const scopedConnections = profileRouteConnections(currentRegistry.connections, connectionId)
 
   const registry = {
     ...currentRegistry,
-    connections: profileRouteConnections(currentRegistry.connections, connectionId)
+    connections: scopedConnections.filter(connection => !isAgentToolsOnlyConnection(connection))
   }
 
   const enumerations = await enumerateRegistryAgentSources(registry)
-  let agents = buildAgentRoster(enumerations, { primaryConnectionId: registry.primary })
+
+  // Discovery during enumeration can annotate a row as tool-only. Re-read the
+  // scope's current eligible connections before seeding agents/sources, or the
+  // request that discovers a tool-only host would immediately publish its
+  // default seed route.
+  const latestRegistry = readDesktopConnectionsRegistry()
+  const scopedIds = new Set(registry.connections.map(connection => connection.id))
+  const connections = latestRegistry.connections.filter(
+    connection => scopedIds.has(connection.id) && !isAgentToolsOnlyConnection(connection)
+  )
+  const allowedIds = new Set(connections.map(connection => connection.id))
+  let agents = buildAgentRoster(enumerations, { primaryConnectionId: latestRegistry.primary }).filter(
+    agent => !agent.connectionId || allowedIds.has(agent.connectionId)
+  )
 
   // Roster enumeration deliberately does not dial connect-on-demand SSH
   // sources. Publish one credential-free seed route so a plugin can be the
   // first caller that opens the tunnel.
-  const sshSeeds = undialedSshRouteSeeds(agents, registry.connections)
+  const sshSeeds = undialedSshRouteSeeds(agents, connections)
 
   if (sshSeeds.length > 0) {
     agents = [
       ...agents,
       ...sshSeeds.map(seed => {
-        const source = registry.connections.find(connection => connection.id === seed.connectionId)!
+        const source = connections.find(connection => connection.id === seed.connectionId)!
 
         return {
           connectionId: source.id,
@@ -13518,7 +13943,7 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, c
   // A local enumeration can fail while remote/cloud sources succeed. Preserve
   // cached v1 profile names as explicitly-local rows so those valid routes do
   // not disappear and duplicate names remain source-qualified.
-  const localSource = registry.connections.find(source => source.kind === 'local')
+  const localSource = connections.find(source => source.kind === 'local')
 
   const localEnumeration = localSource
     ? enumerations.find(({ connection }) => connection.id === localSource.id)
@@ -13548,8 +13973,8 @@ ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames, c
 
   return buildRegistryProfileRoutes({
     agents,
-    primaryConnectionId: registry.primary,
-    sources: registry.connections
+    primaryConnectionId: latestRegistry.primary,
+    sources: connections
   })
 })
 ipcMain.handle('hermes:ssh-config:hosts', async () => ({ hosts: collectSshConfigHosts() }))
@@ -13673,13 +14098,41 @@ ipcMain.handle('hermes:connections:test', async (_event, id) => {
       sshRemoteHermesPath: entry.remoteHermesPath
     })
 
-    if (result?.reachable) {
+    // Discover Hermes directly for every SSH test that reached the host (or found no
+    // Hermes), including a stale tool-only row whose backend now exists but needs an
+    // ownership-support update. Clear/mark the annotation from that definitive verdict.
+    const discoveryRan =
+      result?.reachable === true || result?.sshError === 'hermes-not-found' || result?.sshError === 'update-required'
+    let verdict: string | undefined
+
+    if (discoveryRan) {
       sshInventoryAttemptedAt.delete(entry.id)
       sshRosterCache.delete(entry.id)
-      await probeSshProfileInventory(entry)
+      verdict = await probeSshProfileInventory(entry)
     }
 
-    return result
+    const latest = readDesktopConnectionsRegistry().connections.find(c => c.id === entry.id)
+    const toolOnly = Boolean(latest && isAgentToolsOnlyConnection(latest))
+
+    // Never overwrite this attempt's SSH/auth/timeout verdict with the persisted
+    // annotation: only a definitive absence verdict from this attempt is success.
+    if (toolOnly && verdict === 'tool-only') {
+      return {
+        ...result,
+        agentToolsOnly: true,
+        error: null,
+        reachable: true,
+        sshError: null,
+        sshReachable: true
+      }
+    }
+
+    return {
+      ...result,
+      agentToolsOnly: toolOnly,
+      sshReachable:
+        verdict !== 'stale' && Boolean(result?.reachable || result?.sshError === 'update-required')
+    }
   }
 
   // Remote/cloud/local probe built DIRECTLY from the registry entry. Routing
@@ -13802,8 +14255,41 @@ async function probeSshProfileInventory(connection) {
   )
 
   try {
-    const platform = await ssh.open().then(() => detectRemotePlatform(ssh, sshConfig.remoteHermesPath || ''))
+    await ssh.open()
+    const platform = await detectRemotePlatform(ssh, sshConfig.remoteHermesPath || '')
+
+    // A reachable POSIX host with no Hermes executable is an agent-tools target, not
+    // a backend: annotate it so every agent surface and background dial leaves it alone.
+    // An explicit remoteHermesPath is not treated as evidence of absence (a wrong path
+    // must stay a configuration error, not silently hide the machine).
+    if (platform?.os !== 'Windows' && !sshConfig.remoteHermesPath) {
+      try {
+        await remoteLifecycle.locateHermes(ssh, '')
+      } catch (error: any) {
+        if (error?.kind === 'hermes-not-found') {
+          if (!(await setConnectionAgentToolsOnly(connection.id, true, connection))) {
+            return 'stale'
+          }
+          sshRosterCache.delete(connection.id)
+          connectionInstallIds.delete(connection.id)
+
+          return 'tool-only'
+        }
+
+        throw error
+      }
+    }
+
     const profiles = await remoteLifecycle.listRemoteHermesProfiles(ssh, platform)
+
+    // Clearing the verdict requires a successful inventory: Windows or an
+    // explicit remoteHermesPath skips locateHermes, so do not drop the
+    // annotation merely because that discovery was skipped.
+    if (connection.agentToolsOnly === true) {
+      if (!(await setConnectionAgentToolsOnly(connection.id, false, connection))) {
+        return 'stale'
+      }
+    }
 
     if (profiles.length > 0) {
       sshRosterCache.set(connection.id, profiles)
@@ -13847,9 +14333,11 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
   // hung >30s in live repro). Bound each source's enumeration; a timeout is
   // reported like any other unreachable source and retried on the next poll.
 
-  return withoutInteractiveOauthLogin(() =>
-    Promise.all(
-      registry.connections.map(async connection => {
+  return withoutInteractiveOauthLogin(async () => {
+    const rows = await Promise.all(
+      registry.connections
+        .filter(connection => !isAgentToolsOnlyConnection(connection))
+        .map(async connection => {
         let sourceFailureDetail = ''
 
         let raw: {
@@ -13867,7 +14355,10 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
           // respawn Spark/Mini every Bot Mode poll (~5s), then the mux died
           // (ECONNRESET / liveness probe drop).
           if (connection.kind === 'ssh') {
-            await probeSshProfileInventory(connection)
+            const inventory = await probeSshProfileInventory(connection)
+            if (inventory === 'tool-only' || inventory === 'stale') {
+              return null
+            }
             // The inventory probe learns the backend's install id on its own session; carrying it
             // here is what lets two ssh addresses for one machine collapse to one row.
             raw = {
@@ -13971,9 +14462,11 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
           ...(raw.installId ? { installId: raw.installId } : {}),
           ...(raw.profileMetadata ? { profileMetadata: raw.profileMetadata } : {})
         }
-      })
+        })
     )
-  )
+
+    return rows.filter(Boolean)
+  })
 }
 
 ipcMain.handle('hermes:agents:roster', async () => {
@@ -14046,6 +14539,14 @@ async function requestManagedSshUpdate(rawId) {
     return refusedManagedSshUpdate(connectionId, correlationId, `No connection with id "${connectionId}".`)
   }
 
+  if (isAgentToolsOnlyConnection(source)) {
+    return refusedManagedSshUpdate(
+      connectionId,
+      correlationId,
+      `"${source.label || connectionId}" is an SSH machine saved for agent tools only; it does not run a Hermes gateway. Retest it in Settings → Machines if Hermes was installed later.`
+    )
+  }
+
   if (source.kind !== 'ssh') {
     return refusedManagedSshUpdate(
       connectionId,
@@ -14083,7 +14584,7 @@ ipcMain.handle('hermes:connections:update-managed', async (_event, rawId) => req
 // drain/update/restore lifecycle; URL remotes POST their backend updater.
 ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
   const results = await updateAllConnections(
-    readDesktopConnectionsRegistry().connections,
+    readDesktopConnectionsRegistry().connections.filter(connection => !isAgentToolsOnlyConnection(connection)),
     payload,
     async (connection: RegistryConnection) => {
       const base = { connectionId: connection.id, label: connection.label, kind: connection.kind }
@@ -14421,8 +14922,11 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
   return sanitizeDesktopConnectionConfig(config, payload?.profile, loginsFor(_event.sender))
 })
 
-registerDesktopProfilePreferenceIpc(ipcMain, desktopProfilePreferences, connectionId =>
-  readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId)
+registerDesktopProfilePreferenceIpc(
+  ipcMain,
+  desktopProfilePreferences,
+  connectionId => readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId),
+  usableDefaultProfileRoute
 )
 ipcMain.handle('hermes:profile:get', async () => ({ profile: readActiveDesktopProfile() }))
 // Persistence-only sibling of hermes:profile:set: records the profile the

@@ -28,6 +28,7 @@
  */
 
 // Relative, not `@hermes/shared`: esbuild bundles electron/ without tsconfig paths.
+import { isAgentToolsOnlyConnection } from '../../shared/src/connection-role'
 import { HERMES_CLOUD_MANAGED, isHermesCloudUrl } from '../../shared/src/hermes-cloud'
 
 import {
@@ -86,6 +87,10 @@ export interface RegistryConnection {
   remoteHermesPath?: string
   remoteProfile?: string
   agentExec?: boolean
+  /** ssh: true when the host has no Hermes gateway and exists only as an agent
+   *  tools target (`device="<id>"`), annotated from a successful SSH probe that
+   *  found no `hermes` install. Never dialed or listed as an agent source. */
+  agentToolsOnly?: boolean
   /** ssh: adopted served-token envelopes keyed by SSH ownership id. Each
    * Desktop profile on one SSH connection owns its own remote serve and lock
    * fingerprint, so one shared `token` made every reconnect reap the other
@@ -118,7 +123,7 @@ export function normalizeSshOwnerTokens(value: unknown): Record<string, unknown>
 }
 
 function sshStoredTokens(
-  entry: { agentExec?: unknown; ownerTokens?: unknown; token?: unknown },
+  entry: { agentExec?: unknown; agentToolsOnly?: unknown; ownerTokens?: unknown; token?: unknown },
   reservedId?: string
 ): Partial<RegistryConnection> {
   if (entry.agentExec === true && (reservedId === 'agent' || reservedId === 'user')) {
@@ -127,6 +132,7 @@ function sshStoredTokens(
   const ownerTokens = normalizeSshOwnerTokens(entry.ownerTokens)
   return {
     ...(entry.agentExec === true ? { agentExec: true } : {}),
+    ...(entry.agentToolsOnly === true ? { agentToolsOnly: true } : {}),
     ...(entry.token !== undefined ? { token: entry.token } : {}),
     ...(ownerTokens ? { ownerTokens } : {})
   }
@@ -985,8 +991,8 @@ function pickCanonicalConnection<T extends { connection: RegistryConnection; ord
 
 export interface UpdateEligibility {
   eligible: boolean
-  /** Present when not eligible: 'cloud-managed' (platform updates it). */
-  reason?: typeof HERMES_CLOUD_MANAGED
+  /** Present when not eligible: 'cloud-managed' (platform updates it) or a tool-only SSH host. */
+  reason?: typeof HERMES_CLOUD_MANAGED | 'agent-tools-only'
 }
 
 /**
@@ -996,6 +1002,10 @@ export interface UpdateEligibility {
  * are all eligible (reachability and busy checks happen at dispatch time).
  */
 export function updateEligibility(connection: RegistryConnection): UpdateEligibility {
+  if (isAgentToolsOnlyConnection(connection)) {
+    return { eligible: false, reason: 'agent-tools-only' }
+  }
+
   if (connection.kind === 'cloud' || cloudMachineLink(connection) !== null || isHermesCloudUrl(connection.url)) {
     return { eligible: false, reason: HERMES_CLOUD_MANAGED }
   }
@@ -1069,6 +1079,7 @@ export interface ConnectionInput {
   remoteHermesPath?: string
   remoteProfile?: string
   agentExec?: boolean
+  agentToolsOnly?: boolean
 }
 
 /**
@@ -1163,7 +1174,10 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
       kind: 'ssh',
       label,
       ...sshFields,
-      ...sshStoredTokens({ agentExec: input.agentExec, token: input.token }, id)
+      ...sshStoredTokens(
+        { agentExec: input.agentExec, agentToolsOnly: input.agentToolsOnly, token: input.token },
+        id
+      )
     }
     return entry
   }
@@ -1227,6 +1241,46 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
   throw new Error(`Unknown connection kind: ${String(kind)}`)
 }
 
+export function sameSshTarget(
+  before: { host?: unknown; port?: unknown; remoteHermesPath?: unknown; user?: unknown },
+  after: { host?: unknown; port?: unknown; remoteHermesPath?: unknown; user?: unknown }
+): boolean {
+  const key = (row: { host?: unknown; port?: unknown; remoteHermesPath?: unknown; user?: unknown }) => {
+    const ssh = normalizeSshConfig({
+      mode: 'ssh',
+      host: row.host as string | undefined,
+      port: row.port as number | string | undefined,
+      remoteHermesPath: row.remoteHermesPath as string | undefined,
+      user: row.user as string | undefined
+    })
+
+    return ssh ? [ssh.host || '', ssh.user || '', ssh.port ?? 22, ssh.remoteHermesPath || ''].join('\0') : null
+  }
+
+  const left = key(before)
+  const right = key(after)
+
+  return left !== null && left === right
+}
+
+/**
+ * Full route target for ownership/verdict validity: same discovery target plus
+ * the same SSH key path. Cross-row discovery guards intentionally use
+ * sameSshTarget instead, since one host can have multiple keyPath entries.
+ */
+export function sameSshRouteTarget(
+  before: { host?: unknown; keyPath?: unknown; port?: unknown; remoteHermesPath?: unknown; user?: unknown },
+  after: { host?: unknown; keyPath?: unknown; port?: unknown; remoteHermesPath?: unknown; user?: unknown }
+): boolean {
+  if (!sameSshTarget(before, after)) {
+    return false
+  }
+
+  const keyPath = (row: { keyPath?: unknown }) => String(row.keyPath || '').trim()
+
+  return keyPath(before) === keyPath(after)
+}
+
 /**
  * Merge a (possibly partial) edit payload over the stored entry so fields the
  * editor doesn't carry survive a save. Renaming a migrated cloud entry must
@@ -1265,6 +1319,7 @@ export function mergeConnectionInput(input: ConnectionInput, existing?: null | R
   inherit('remoteHermesPath')
   inherit('remoteProfile')
   inherit('agentExec')
+  inherit('agentToolsOnly')
   // Headers inherit like other dial fields: an edit payload that omits the
   // field keeps the stored set; an explicit payload (even {}) is
   // authoritative so the editor can clear them.
@@ -1279,6 +1334,18 @@ export function mergeConnectionInput(input: ConnectionInput, existing?: null | R
   if (input.host === undefined || !String(input.host).trim()) {
     inherit('user')
     inherit('port')
+  }
+
+  // The tool-only annotation belongs to the host; a move to another address must be
+  // re-probed instead of inheriting the old verdict. Compare the normalized target so
+  // an editor's full `user@host:port` string equal to the stored fields keeps it.
+  if (
+    input.kind === 'ssh' &&
+    existing.kind === 'ssh' &&
+    merged.agentToolsOnly === true &&
+    !sameSshRouteTarget(existing, merged)
+  ) {
+    delete merged.agentToolsOnly
   }
 
   return merged
@@ -1306,7 +1373,8 @@ export function connectionDialFieldsChanged(before: RegistryConnection, after: R
     'port',
     'keyPath',
     'remoteHermesPath',
-    'remoteProfile'
+    'remoteProfile',
+    'agentToolsOnly'
   ]
 
   for (const field of fields) {
@@ -1508,14 +1576,16 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
   }
 
   const storedPrimary = String(parsed.primary || '').trim()
-  const primary = connections.some(c => c.id === storedPrimary) ? storedPrimary : LOCAL_CONNECTION_ID
+  const usableId = (id: string) =>
+    connections.find(connection => connection.id === id && !isAgentToolsOnlyConnection(connection)) !== undefined
+  const primary = usableId(storedPrimary) ? storedPrimary : LOCAL_CONNECTION_ID
   const storedLastUsed = String(parsed.lastUsed || '').trim()
 
   const normalized: ConnectionRegistry = {
     version: REGISTRY_VERSION,
     primary,
     launchMode: parsed.launchMode === 'last-used' ? 'last-used' : 'primary',
-    lastUsed: connections.some(c => c.id === storedLastUsed) ? storedLastUsed : primary,
+    lastUsed: usableId(storedLastUsed) ? storedLastUsed : primary,
     connections,
     ...disconnectedCloudMachinesField(parsed.disconnectedCloudMachines)
   }
@@ -1731,8 +1801,16 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
 
 /** Point the window/primary backend at another registered connection. */
 export function setPrimaryConnection(registry: ConnectionRegistry, id: string): ConnectionRegistry {
-  if (!registry.connections.some(c => c.id === id)) {
+  const target = registry.connections.find(c => c.id === id)
+
+  if (!target) {
     throw new Error(`No connection with id "${id}".`)
+  }
+
+  if (isAgentToolsOnlyConnection(target)) {
+    throw new Error(
+      `"${target.label || id}" is an SSH machine saved for agent tools only; it cannot be the primary gateway.`
+    )
   }
 
   return { ...registry, primary: id }
@@ -1740,8 +1818,16 @@ export function setPrimaryConnection(registry: ConnectionRegistry, id: string): 
 
 /** Remember the last source the Sessions workspace opened successfully. */
 export function setLastUsedConnection(registry: ConnectionRegistry, id: string): ConnectionRegistry {
-  if (!registry.connections.some(c => c.id === id)) {
+  const target = registry.connections.find(c => c.id === id)
+
+  if (!target) {
     throw new Error(`No connection with id "${id}".`)
+  }
+
+  if (isAgentToolsOnlyConnection(target)) {
+    throw new Error(
+      `"${target.label || id}" is an SSH machine saved for agent tools only; it cannot be the last-used gateway.`
+    )
   }
 
   return { ...registry, lastUsed: id }
@@ -1900,6 +1986,16 @@ export function reconcileRegistryDrift(
       delete aligned.remoteHermesPath
       delete aligned.remoteProfile
       Object.assign(aligned, identityFields)
+
+      // A corrected discovery path (or explicit Hermes path) invalidates a previous
+      // probe verdict; the next connect/test must re-discover instead of inheriting it.
+      if (
+        aligned.agentToolsOnly === true &&
+        ((registered.keyPath || '') !== (aligned.keyPath || '') ||
+          (registered.remoteHermesPath || '') !== (aligned.remoteHermesPath || ''))
+      ) {
+        delete aligned.agentToolsOnly
+      }
 
       return { changed: true, registry: upsertConnection(registry, aligned) }
     }

@@ -1,3 +1,5 @@
+import { isAgentToolsOnlyConnection } from '../../shared/src/connection-role'
+
 import {
   connectionScopeKey,
   modeIsRemoteLike,
@@ -6,7 +8,7 @@ import {
   profileRemoteOverride,
   profileSshOverride
 } from './connection-config'
-import type { ConnectionRegistry } from './connection-registry'
+import { type ConnectionRegistry, sameSshTarget } from './connection-registry'
 import { matchingConnectionId, type StoredRoute } from './connection-route-identity'
 
 type RouteSource = 'env' | 'profile' | 'registry' | 'settings'
@@ -19,6 +21,18 @@ interface SshRouteConfig {
   remoteHermesPath?: string
   remoteProfile?: string
   user?: string
+}
+
+/**
+ * A legacy profile/global SSH route targets a tool-only saved host when its
+ * discovery target (host/user/port/remoteHermesPath) matches, independent of
+ * profile names and key paths. An explicit remoteHermesPath only matches an
+ * annotated row that carries the same path (annotations never have one).
+ */
+function targetsToolOnlyDiscoveryHost(registry: ConnectionRegistry, ssh: SshRouteConfig): boolean {
+  return (registry.connections || []).some(
+    connection => isAgentToolsOnlyConnection(connection) && sameSshTarget(connection, ssh)
+  )
 }
 
 export type DesktopRemoteRoute =
@@ -115,6 +129,12 @@ export function resolveDesktopRemoteRoute({
   if (sshOverride) {
     const route = { ...sshOverride, kind: 'ssh' as const }
 
+    if (targetsToolOnlyDiscoveryHost(registry, sshOverride)) {
+      return null
+    }
+
+    const matchedId = matchingConnectionId(registry, route, 'unique')
+
     return withConnectionId(
       {
         kind: 'ssh' as const,
@@ -122,7 +142,7 @@ export function resolveDesktopRemoteRoute({
         ssh: sshOverride,
         token: profileConfig?.token
       },
-      matchingConnectionId(registry, route, 'unique')
+      matchedId
     )
   }
 
@@ -154,11 +174,16 @@ export function resolveDesktopRemoteRoute({
       throw new Error('SSH remote mode is selected but no host is configured.')
     }
 
+    if (targetsToolOnlyDiscoveryHost(registry, ssh)) {
+      return null
+    }
+
     const route = { ...ssh, kind: 'ssh' as const }
+    const primaryMatch = matchingConnectionId(registry, route, 'primary')
 
     return withConnectionId(
       { kind: 'ssh' as const, source: 'settings' as const, ssh, token: config.remote?.token },
-      matchingConnectionId(registry, route, 'primary')
+      primaryMatch
     )
   }
 
@@ -205,7 +230,7 @@ function resolveRegistryPrimaryRoute(registry: ConnectionRegistry): DesktopRemot
 
   const entry = (registry.connections || []).find(connection => connection.id === primaryId)
 
-  if (!entry) {
+  if (!entry || isAgentToolsOnlyConnection(entry)) {
     return null
   }
 

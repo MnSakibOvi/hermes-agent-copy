@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent import deadline as agent_deadline
 from agent.delegation_context import current_delegation_id, is_delegated_child_context
-from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call
+from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call, in_flight_fields, tool_errors_since
 from tools.context import prompt_callback_accessors
 from tools.terminal_tool_result import _cwd_fallback_note
 
@@ -1073,6 +1073,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     )
     def clean(text: str) -> str:
         return _sanitize_output_text(text)
+    in_flight = in_flight_fields(kernel.tool_call_log)  # snapshot before teardown can finish a call
     if status in ("timeout", "interrupted"):
         # No safe way to interrupt one cell in place: kill the kernel, report the loss, respawn next call.
         _REGISTRY.discard(key, kernel)
@@ -1091,7 +1092,6 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     if lost_why:
         result["kernel"].update(state_lost=True, note=lost_state_note(lost_why))
     result.update(stdout_metadata)
-    from tools.code_execution_rpc import tool_errors_since
     tool_errors = tool_errors_since(kernel.tool_call_log, kernel.cell_log_start)
     if tool_errors:
         result["tool_errors"] = tool_errors
@@ -1154,6 +1154,8 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                       + (": " + stderr_raw.strip() if stderr_raw.strip() else "."))
     elif cell_stderr:
         result["output"] = _with_stderr(stdout_text, cell_stderr)
+    if result["status"] != "success":
+        result.update(in_flight or in_flight_fields(kernel.tool_call_log))
     return result
 
 

@@ -299,6 +299,20 @@ def _rollback(snapshots, results, claims):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
+def _route_sole_stow(operations, default_name: str | None, task_id: str | None,
+                      session_id: str | None, *, smt, tool_error) -> str | None:
+    if not any(isinstance(op, dict) and op.get("action") == "stow" for op in operations):
+        return None
+    # Read-only: nothing to snapshot, nothing to roll back, so it never joins a mutating batch.
+    if len(operations) != 1:
+        return tool_error("stow must be the SOLE op in its call — it changes nothing on disk, "
+                          "so it has nothing to roll back.", success=False)
+    nm = operations[0].get("name") or default_name
+    if not nm:
+        return tool_error("operations[0] (stow) needs a 'name'.", success=False)
+    return smt.skill_manage(action="stow", name=nm, task_id=task_id, session_id=session_id)
+
+
 def _skill_manage_batch(operations, default_name: str | None = None, task_id: str | None = None,
                         session_id: str | None = None) -> str:
     """Apply operations atomically: every touched skill is snapshotted first and any
@@ -321,15 +335,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             return tool_error("operations[0] (delete) needs a 'name'.", success=False)
         return _smt.skill_manage(action="delete", name=nm, task_id=task_id, session_id=session_id,
                                  absorbed_into=operations[0].get("absorbed_into"))
-    if any(isinstance(op, dict) and op.get("action") == "stow" for op in operations):
-        # Read-only: nothing to snapshot, nothing to roll back, so it never joins a mutating batch.
-        if len(operations) != 1:
-            return tool_error("stow must be the SOLE op in its call — it changes nothing on disk, "
-                              "so it has nothing to roll back.", success=False)
-        nm = operations[0].get("name") or default_name
-        if not nm:
-            return tool_error("operations[0] (stow) needs a 'name'.", success=False)
-        return _smt.skill_manage(action="stow", name=nm, task_id=task_id, session_id=session_id)
+    if (stow_result := _route_sole_stow(operations, default_name, task_id, session_id,
+                                        smt=_smt, tool_error=tool_error)) is not None:
+        return stow_result
     names, err = _validate_batch_ops(operations, default_name, tool_error)
     if err is not None:
         return err

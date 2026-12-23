@@ -2442,6 +2442,9 @@ Separately from tool-use enforcement, Hermes injects an **execution-discipline**
 ```yaml
 agent:
   execution_guidance: "auto"   # "auto" | true | false | ["model-substring", ...]
+  # Append concise-output/cost-awareness guidance to the system prompt. Off by default;
+  # enabling it changes the system prompt and invalidates the cached prefix once.
+  cost_awareness: false
 ```
 
 | Value | Behavior |

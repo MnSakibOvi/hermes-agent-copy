@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set
 
 from hermes_constants import get_hermes_home
+from agent import workorder_freeze
 from agent.skill_utils import get_disabled_skill_names
 from tools import skill_usage
 from utils import atomic_json_write
@@ -219,7 +220,11 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
     # Cron-referenced skills are in use by definition (usage only bumps when a
     # job fires, so paused/rare jobs would age them out). Treat as pinned.
     protected = _cron_referenced_skills()
-    counts = {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0, "seeded": 0}
+    frozen = workorder_freeze.active_freezes()
+    counts = {"marked_stale": 0, "archived": 0, "reactivated": 0, "checked": 0,
+              "seeded": 0, "skipped_frozen_window": 0}
+    if frozen.read_failed:
+        return counts
 
     def _set(name: str, state: str, key: str) -> None:
         _u.set_state(name, state)
@@ -230,6 +235,10 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
     for row in _u.curated_report():
         counts["checked"] += 1
         name = row["name"]
+        if directory := workorder_freeze.frozen_skill_dir(name, frozen):
+            counts["skipped_frozen_window"] += 1
+            workorder_freeze.record_skip("state_transition_skipped", name, directory, frozen)
+            continue
         if row.get("pinned") or name in protected or (locked_names and is_locked_skill(name, locked_names)):
             continue
         # First sight with no persisted record: anchor its clock to now and defer.
@@ -846,7 +855,7 @@ def _render_report_markdown(p: dict[str, Any]) -> str:
 
 # --- Orchestrator — spawn a forked AIAgent for the LLM review pass ---
 
-def _render_candidate_list() -> str:
+def _render_candidate_list(frozen: workorder_freeze.FreezeSnapshot | None = None) -> str:
     """Human/agent-readable list of LLM consolidation candidates.
 
     Bundled built-ins are excluded even when ``curator.prune_builtins`` is
@@ -862,10 +871,19 @@ def _render_candidate_list() -> str:
     the same-tool-failure halt ends the run with zero findings.
     """
     disabled = get_disabled_skill_names()
-    rows = [
-        r for r in skill_usage.curated_report()
-        if not skill_usage.is_bundled(r["name"]) and r["name"] not in disabled
-    ]
+    if frozen is None:
+        frozen = workorder_freeze.active_freezes()
+    if frozen.read_failed:
+        return "No agent-created skills to review while the workorder freeze registry is unavailable."
+    rows = []
+    for row in skill_usage.curated_report():
+        name = row["name"]
+        if skill_usage.is_bundled(name) or name in disabled:
+            continue
+        if directory := workorder_freeze.frozen_skill_dir(name, frozen):
+            workorder_freeze.record_skip("candidate_excluded", name, directory, frozen)
+            continue
+        rows.append(row)
     if not rows:
         return "No agent-created skills to review."
     cron_referenced = _cron_referenced_skills()
@@ -899,7 +917,11 @@ def _consolidation_pass(prefix: str, auto_summary: str, dry_run: bool, before_na
     """The LLM half of a run: fork (unless no candidates), then append the rename map (`old-name → umbrella`) so users
     needn't dig into REPORT.md. Returns ``(final_summary, llm_meta)``; never raises."""
     try:
-        candidate_list = _render_candidate_list()
+        frozen = workorder_freeze.active_freezes()
+        if frozen.read_failed:
+            summary = "skipped (workorder freeze registry unavailable)"
+            return f"{prefix}{auto_summary}; llm: {summary}", _llm_meta(summary)
+        candidate_list = _render_candidate_list(frozen)
         if "No agent-created skills" in candidate_list:
             final_summary = f"{prefix}{auto_summary}; llm: skipped (no candidates)"
             llm_meta = _llm_meta("skipped (no candidates)")
@@ -908,7 +930,8 @@ def _consolidation_pass(prefix: str, auto_summary: str, dry_run: bool, before_na
             # prune_builtins: archival is the deterministic pass's job, and
             # the bundled policy is archive-only. Hard rule #1 therefore
             # stands unqualified.
-            prompt = f"{CURATOR_REVIEW_PROMPT.replace('{desc_limit}', str(get_skill_desc_limit()))}\n\n{candidate_list}"
+            review_prompt = CURATOR_REVIEW_PROMPT.replace("{desc_limit}", str(get_skill_desc_limit()))
+            prompt = f"{review_prompt}{workorder_freeze.review_note(frozen)}\n\n{candidate_list}"
             if dry_run:
                 prompt = f"{CURATOR_DRY_RUN_BANNER}\n\n{prompt}"
             llm_meta = _run_llm_review(prompt)

@@ -1,0 +1,58 @@
+name: horos
+title: Horos
+repo: https://github.com/biondogs/horos
+sha: f77a7037de97d729129bca80e5292e3b67fe80d6
+description: >-
+  Hardware inventory for agents: one YAML register of machines (board, type, lock, contact policy,
+  health, vault references), an inventory page, an operator-confirmed ssh Console, 29 hw_* tools, an
+  hw CLI and a skill. Agents act on machines only through the hw_* tools under a per-level policy, or a
+  bound terminal environment; a pre_tool_call guard refuses an agent's own ssh/scp/rsync to an
+  inventory machine. Disclosure: ssh from the gateway to inventory machines only, and only as each
+  machine's contact policy allows (never is the default); optional bw CLI calls to the operator's
+  Bitwarden/Vaultwarden server; hw report --notify POSTs to notify_target only when set and passed;
+  reads the gateway's ssh config and the keys ssh uses; binding a profile edits that profile's
+  config.yaml through hermes config set; stores vault reference names only, never values; the vault
+  session is the bw_session secret setting read through Hermes' secret route; the optional agent daemon
+  is Rust source in this repo, built by this repo's public CI and pinned by sha256 at install time.
+maintainer: biondogs
+tier: community
+category: tools
+requires_hermes: ">=1.0.0"
+version: "2.0.0"
+image: https://raw.githubusercontent.com/biondogs/horos/f77a7037de97d729129bca80e5292e3b67fe80d6/docs/media/banner.jpg
+platforms: []
+capabilities:
+  provides_tools:
+    - hw_list
+    - hw_add
+    - hw_retire
+    - hw_type
+    - hw_board
+    - hw_lock
+    - hw_watch
+    - hw_contact
+    - hw_report
+    - hw_cred_list
+    - hw_cred_due
+    - hw_cred_plan
+    - hw_stats
+    - hw_exec
+    - hw_script
+    - hw_read
+    - hw_write
+    - hw_patch
+    - hw_ls
+    - hw_search
+    - hw_proc_start
+    - hw_proc_poll
+    - hw_proc_read
+    - hw_proc_kill
+    - hw_pty_open
+    - hw_pty_run
+    - hw_pty_send
+    - hw_pty_screen
+    - hw_pty_close
+  provides_hooks:
+    - pre_tool_call
+  provides_middleware: []
+  requires_env: []

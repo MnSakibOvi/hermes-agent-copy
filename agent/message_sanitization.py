@@ -181,6 +181,23 @@ def _escape_invalid_chars_in_json_strings(raw: str) -> str:
 # content that can hold real user data (a truncated write_file), so bound it generously.
 _FULL_ARGS_LOG_BOUND = 100_000
 
+#: Scalar-token characters for the Pass 6 join guard: alnum/underscore plus numeric
+#: syntax (. + -). Decimal points and exponent signs fuse into new scalar tokens just
+#: as readily as digits (1|.5 → 1.5, 1e|-2 → 1e-2), so the guard must cover them.
+_SCALAR_JOIN_CHARS = "_+.-"
+
+#: Characters carrying no container identity for the Pass 6 boundary comparison:
+#: whitespace, structural punctuation and closers are skipped when locating the first
+#: token after a deletion point (a "," or ":" encloses nothing an object/array can
+#: re-parent into; a closer terminates a container rather than hosting one).
+_PASS6_SKIP_CHARS = frozenset(" \t\r\n,}:]")
+
+#: Pass 6 explicit cost bound: maximum parse attempts before falling back to "{}".
+#: Bounds the O(attempts) x O(length) cost on pathological inputs (review: ~0.5s
+#: median at 3,200 objects / 34K chars, quadratic across doublings). Legitimate
+#: repairs need a single deletion found early; 256 is generous headroom.
+_PASS6_MAX_ATTEMPTS=256
+
 
 def _loads_ok(text: str) -> bool:
     try:
@@ -230,6 +247,180 @@ def _rebalance_json_closers(raw: str) -> str | None:
     return "".join(out) + "".join(_JSON_CLOSERS[ch] for ch in reversed(stack))
 
 
+def _pass6_first_following_token(source: str, idx: int) -> int:
+    """Index of the first token after ``source[idx]`` that carries container identity
+    (not whitespace, structural punctuation or a closer); -1 when the deletion at
+    ``idx`` is a TAIL deletion — nothing follows that a re-parenting could reach."""
+    for j in range(idx + 1, len(source)):
+        if source[j] not in _PASS6_SKIP_CHARS:
+            return j
+    return -1
+
+
+def _bracket_stack_top(text: str, upto: int, *, skip_idx: int = -1) -> tuple[str | None, bool]:
+    """String-aware bracket-stack walk of ``text[:upto]``; return ``(stack top before
+    ``upto``, mismatch_seen)``. The top is ``None`` at top level.
+
+    ``skip_idx`` exempts one closer position from mismatch reporting: when the skipped
+    closer MATCHES the stack top it pops normally (a faithful deletion target that is a
+    genuine closer must still unwind the reference walk), and when it does NOT match it
+    is an excess closer stepped over WITHOUT poisoning the walk (the inserted closer
+    Pass 6 targets is often itself the mismatch source). Any OTHER mismatched closer
+    sets ``mismatch_seen`` — the reference is untrustworthy past that point.
+    """
+    stack: list[str] = []
+    in_string = False
+    i = 0
+    while i < upto:
+        ch = text[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if not stack or _JSON_CLOSERS[stack[-1]] != ch:
+                if i == skip_idx:
+                    i += 1
+                    continue
+                return None, True
+            stack.pop()
+        i += 1
+    return (stack[-1] if stack else None), False
+
+
+def _pass6_quoted_string_is_key(source: str, pos: int) -> bool:
+    """True when the quoted string starting at ``pos`` is a JSON object key — the
+    closing quote is followed (after optional whitespace) by ``:``."""
+    i = pos + 1
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            i += 1
+            break
+        i += 1
+    while i < n and source[i] in " \t\r\n":
+        i += 1
+    return i < n and source[i] == ":"
+
+
+def _pass6_deletion_crosses_boundary(source: str, idx: int) -> bool:
+    """Structural faithfulness guard for a single-closer deletion at ``source[idx]``.
+
+    True when the deletion re-parents a following token across a container boundary.
+    Criterion: locate the first token ``t`` after ``idx`` (``_pass6_first_following_token``)
+    and compare the innermost container enclosing ``t`` in the malformed source with the
+    innermost container enclosing ``t`` in the deletion result:
+
+    * deleting an INSERTED closer restores ``t``'s true enclosure — the source walk
+      (with the excess closer exempted via ``skip_idx``) predicts the same stack top as
+      the result walk → faithful;
+    * deleting an ORIGINAL closer re-attaches later tokens to a different container →
+      stack-top type mismatch at ``t`` (an object landing inside an array:
+      ``{"a":[["x"],true],{"k0":"x"}]}`` deleting the "]" after "true" moves the object
+      from object-level into the array).
+
+    A type flip is excused as a SYNTAX REPAIR when ``t`` is a quoted KEY sitting bare
+    in the source (invalid JSON) and the deletion lifts it into an OBJECT: the source
+    stack top is ``[`` (bare key inside an ARRAY — ``[{"arguments": {...}}, "name":
+    "..."}]`` the bridge bare-list shape) or ``None`` (root-object premature closer —
+    the extra ``}`` already popped the root object, ``{"a":{"x":1}},"z":2}``, lifting
+    the bare key ``"z"`` back into the root ``{``). Restoring validity is faithful,
+    not re-parenting (``res_top`` must still be ``{``).
+
+    A tail deletion (no following token) cannot re-parent anything → False. An
+    untrustworthy reference walk (mismatch away from the deletion point) or an implausible
+    result walk → conservatively True (fail closed).
+    """
+    t_pos = _pass6_first_following_token(source, idx)
+    if t_pos < 0:
+        return False  # tail deletion: nothing follows to re-parent
+
+    src_top, src_bad = _bracket_stack_top(source, t_pos, skip_idx=idx)
+    if src_bad:
+        return True  # reference walk untrustworthy past a foreign mismatch
+
+    result = source[:idx] + source[idx + 1:]
+    res_top, res_bad = _bracket_stack_top(result, t_pos - 1)
+    if res_bad:
+        return True  # a parseable candidate walks cleanly by construction; defensive
+
+    if src_top == res_top:
+        return False
+    # Type flip at t: excuse a bare key-value lifted into an OBJECT (syntax repair);
+    # any other flip re-parents a well-formed token → unfaithful. The source stack top
+    # is "[" (bare key inside an ARRAY) or None (root-object premature closer: the extra
+    # "}" already popped the root object, e.g. {"a":{"x":1}},"z":2} — lifting the bare
+    # key "z" back into the root "{" recovers it cleanly without admitting cross-container
+    # re-parenting, since res_top must still be "{").
+    if (src_top in ("[", None) and res_top == "{"
+            and source[t_pos] == '"' and _pass6_quoted_string_is_key(source, t_pos)):
+        return False
+    return True
+
+
+def _pass6_repair(source: str, tool_name: str, log_source: str | None = None) -> str | None:
+    """Pass 6 core: parse-tested closer removal with structural faithfulness guard.
+
+    Scans closers right-to-left (the dominant malformation is an extra trailing closer,
+    so the minimal faithful repair removes it first); for each closer applies the
+    scalar-token-join guard (deletion must not fuse two scalar fragments into a new
+    token) and an explicit cost bound (``_PASS6_MAX_ATTEMPTS``), then accepts the first
+    deletion that both parses and passes ``_pass6_deletion_crosses_boundary``. Returns
+    the repaired candidate, or None when no faithful single-closer deletion parses.
+
+    Extracted as a helper so the repair can be attempted on the ORIGINAL candidate
+    before the greedy tail-trim loop consumes closers: a root-object premature closer
+    ({"a":{"x":1}},"z":2}) has count('}')>count('{'), so the trim loop strips its
+    trailing } first, leaving an unbalanced candidate that Pass 6 running only on the
+    trimmed result can no longer parse-repair (→ {}). Trying Pass 6 on the intact
+    original recovers it end-to-end.
+
+    ``log_source`` overrides the string shown in the repair log (defaults to ``source``)
+    so the fallback call site can still report the original malformed input.
+    """
+    _display = source if log_source is None else log_source
+    _attempts = 0
+    for idx in reversed(range(len(source))):
+        ch = source[idx]
+        if ch in "}]":
+            # Scalar-token-join guard: deletion fusing two scalar fragments into a new
+            # token (1|2 → 12, 1|.5 → 1.5, 1e|-2 → 1e-2) is not a faithful recovery.
+            if (0 < idx < len(source) - 1
+                    and (source[idx - 1].isalnum() or source[idx - 1] in _SCALAR_JOIN_CHARS)
+                    and (source[idx + 1].isalnum() or source[idx + 1] in _SCALAR_JOIN_CHARS)):
+                continue
+            # Explicit cost bound: cap parse attempts (fail-closed to "{}").
+            if _attempts >= _PASS6_MAX_ATTEMPTS:
+                logger.warning(
+                    "Pass 6 attempt cap reached (%d) for %s — falling back to {}",
+                    _PASS6_MAX_ATTEMPTS, tool_name,
+                )
+                break
+            _attempts += 1
+            candidate = source[:idx] + source[idx + 1:]
+            if _loads_ok(candidate):
+                # Structural faithfulness guard: reject deletions that re-parent a
+                # following token across a container boundary.
+                if _pass6_deletion_crosses_boundary(source, idx):
+                    continue
+                logger.warning(
+                    "Repaired premature-closer tool_call arguments for %s: %s → %s",
+                    tool_name, _display[:80], candidate[:80],
+                )
+                return candidate
+    return None
+
+
 def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     """Repair malformed tool_call argument JSON (truncation, trailing commas, Python ``None``,
     control chars); ``"{}"`` if unrepairable so the request succeeds. Repairs log at WARNING."""
@@ -252,6 +443,15 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
         return reserialised
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
+
+    # Pass 6 pre-check: attempt faithful closer-removal on the ORIGINAL candidate before
+    # the greedy tail-trim below consumes closers. A root-object premature closer
+    # ({"a":{"x":1}},"z":2}) has count('}')>count('{'), so the trim loop strips its
+    # trailing } first, leaving an unbalanced candidate that Pass 6 downstream can no
+    # longer parse-repair (→ {}). Recovering it here on the intact original is faithful.
+    _pre6 = _pass6_repair(raw_stripped, tool_name)
+    if _pre6 is not None:
+        return _pre6
 
     # Passes 2-4: strip trailing commas, close unclosed structures, trim excess closers
     # (bounded). Bracket counting is string-aware: delimiters inside string values
@@ -280,6 +480,40 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
             "Repaired control-char-laced tool_call arguments for %s: %s → %s", tool_name, raw_stripped[:80], escaped[:80],
         )
         return escaped
+
+    # Pass 6: parse-tested closer removal. A mid-string "premature closer" (the model
+    # writes }} after the inner dict, prematurely closing the outer dict so sibling keys
+    # degenerate into bare key-value pairs inside the array, leaving one extra closer)
+    # defeats the tail-trimming above: the string ends with balanced brackets, so there
+    # is no excess closer at the tail to trim. Try removing each closer bracket in turn
+    # and return the first candidate that parses AND passes the structural faithfulness
+    # guard below.
+    #
+    # Candidates are tried RIGHT-TO-LEFT: the dominant malformation is an extra TRAILING
+    # closer, and the minimal faithful repair removes it (preserving sibling structure)
+    # instead of an inner closer that re-parents a following sibling into a child
+    # container ({"b":[[1],1]]} → {"b":[[1,1]]} pulls sibling 1 into the inner array —
+    # a silent semantic rewrite with no input evidence). A tail deletion only parses
+    # when the tail closer is genuinely extra, so right-to-left order self-corrects.
+    # Ordering alone is only a heuristic, though: when an extra "]" sits MID-array, a
+    # later original closer also parses ({"a":[["x"],true],{"k0":"x"}]} — deleting the
+    # "]" after "true" re-parents the object into the array), so order must not be the
+    # sole arbiter.
+    #
+    # Three safeguards bound unfaithful candidates and cost:
+    # (1) scalar-token-join guard — deletion fusing two scalar fragments into a new
+    #     token, covering numeric syntax (1|.5 → 1.5, 1e|-2 → 1e-2);
+    # (2) structural faithfulness guard — reject deletions that re-parent a following
+    #     token across a container boundary (_pass6_deletion_crosses_boundary);
+    # (3) explicit cost bound — parse attempts capped at _PASS6_MAX_ATTEMPTS so
+    #     pathological inputs (many closers x long string) cannot drive quadratic
+    #     blowup (review: ~0.5s median at 3,200 objects / 34K chars).
+    # Pass 6 fallback on the reshaped candidate: the pre-check above already attempted
+    # the intact original; this catches malformations the trim/escape passes reshaped
+    # (e.g. control-char-laced input that only parses after escaping).
+    _result6 = _pass6_repair(fixed, tool_name, log_source=raw_stripped)
+    if _result6 is not None:
+        return _result6
 
     logger.warning(
         "Unrepairable tool_call arguments for %s — replaced with empty object (was: %s)",

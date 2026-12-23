@@ -12,6 +12,8 @@ export function ComposerConnectionNotice({
   machine,
   message,
   onRetry,
+  retryLabel,
+  retryPending,
   reconnecting = false
 }: {
   machine: null | string
@@ -19,6 +21,8 @@ export function ComposerConnectionNotice({
    *  unreachable machine); otherwise the machine-unreachable copy. */
   message?: null | string
   onRetry?: (() => void) | undefined
+  retryLabel?: string
+  retryPending?: boolean
   /** A re-attach in progress on a reachable machine: calm, not an error. */
   reconnecting?: boolean
 }) {
@@ -44,8 +48,15 @@ export function ComposerConnectionNotice({
         {!reconnecting && message !== t.desktop.chatUpdatesPaused && ` · ${t.desktop.chatUpdatesPaused}`}
       </span>
       {onRetry && (
-        <Button className="h-6 shrink-0 px-2 text-xs" onClick={onRetry} size="sm" type="button" variant="outline">
-          {t.desktop.resumeRetry}
+        <Button
+          className="h-6 shrink-0 px-2 text-xs"
+          disabled={retryPending}
+          onClick={onRetry}
+          size="sm"
+          type="button"
+          variant="outline"
+        >
+          {retryLabel ?? t.desktop.resumeRetry}
         </Button>
       )}
     </div>

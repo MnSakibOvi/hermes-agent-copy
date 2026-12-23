@@ -385,6 +385,9 @@ def _build_child_agent(
         child._delegate_parent_ref = weakref.ref(parent_agent)
     except TypeError:
         child._delegate_parent_ref = None  # non-weakref-able test doubles
+    # A late background reply folds its cache miss into the chat it was spawned for, not a later session.
+    from agent.prompt_cache_lifecycle.miss import bind_child_root
+    bind_child_root(child, parent_agent)
     # Sidebar marker: subagent sessions stay out of session pickers even when a
     # parent delete orphans them (mirrors /branch's ``_branched_from``). The
     # subagent_id lets a viewer find the stored transcript once the live registry

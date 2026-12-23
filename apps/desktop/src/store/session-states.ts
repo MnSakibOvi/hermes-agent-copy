@@ -421,6 +421,10 @@ function writeSessionState(runtimeId: string, updater: (state: ClientSessionStat
   }
 }
 
+export function setSessionYoloState(runtimeId: string, yolo: boolean) {
+  writeSessionState(runtimeId, state => (state.yolo === yolo ? state : { ...state, yolo }))
+}
+
 /** The backend reported the turn over and its end events never arrived. Settle
  *  it like the running=false edge: nothing is interrupted, the kept stream
  *  bubble is remembered so a late message.complete settles onto it. */

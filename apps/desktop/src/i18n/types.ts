@@ -3303,6 +3303,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     workerNoProgress: string
     workerReadFailed: string
     restoreImageDraft: string
+    dismissImageDraft: string
     queueCancelFailed: string
     steerAnsweredTitle: string
     steerAnsweredBody: string

@@ -3800,6 +3800,7 @@ export const en: Translations = {
     workerNoProgress: 'No progress saved yet.',
     workerReadFailed: 'Could not read saved progress.',
     restoreImageDraft: 'Restore image draft',
+    dismissImageDraft: 'Dismiss image draft',
     queueCancelFailed: "Couldn't remove the queued turn",
     steerAnsweredTitle: 'Correction reached the agent',
     steerAnsweredBody: 'The connection dropped, but Hermes shows the agent received your correction and replied after it before the turn ended. It was not sent again — check the reply to see whether it took effect.',

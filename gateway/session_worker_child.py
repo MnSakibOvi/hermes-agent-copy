@@ -22,9 +22,17 @@ def _limit(section, key):
         return _DEFAULTS[key]
 
 
-def delegation_limits(authority, execution_id, session_id):
+def _per_model_limit(section, model, provider):
+    """Per-route override for the worker-child reservation, else the global limit."""
+    from agent.subagents.config import _per_model_concurrency
+    value = _per_model_concurrency(section, model, provider)
+    return value if value is not None else _limit(section, 'max_concurrent_children')
+
+
+def delegation_limits(authority, execution_id, session_id, model=None, provider=None):
     """``(max_concurrent_children, max_spawn_depth)`` from the root conversation's frozen policy
-    (the profile's config for a session with no local policy), never from the asking worker."""
+    (the profile's config for a session with no local policy), never from the asking worker.
+    ``model``/``provider`` select a ``max_concurrent_children_by_model`` entry when given."""
     from gateway.session_policy import policy_for_source, profile_config
     root = execution_id.split(CHILD_SEPARATOR, 1)[0]
     if root != execution_id:
@@ -34,7 +42,8 @@ def delegation_limits(authority, execution_id, session_id):
     policy = policy_for_source(authority.runner, live.source) if live is not None else None
     config = policy.config(authority) if policy is not None else profile_config(authority)
     section = config.get('delegation') or {}
-    return _limit(section, 'max_concurrent_children'), _limit(section, 'max_spawn_depth')
+    cap = _per_model_limit(section, model, provider) if model else _limit(section, 'max_concurrent_children')
+    return cap, _limit(section, 'max_spawn_depth')
 
 
 async def worker_child_request(connection, ref, params):
@@ -56,7 +65,12 @@ async def worker_child_request(connection, ref, params):
     def read_limits():
         try:
             authority._require_admission_open()
-            return None, delegation_limits(authority, params['execution_id'], params['session_id'])
+            raw = params['payload']
+            payload = raw.payload if isinstance(raw, WorkerDelegationPayload) else raw
+            model = payload.get('model') if isinstance(payload, dict) else None
+            provider = payload.get('provider') if isinstance(payload, dict) else None
+            return None, delegation_limits(authority, params['execution_id'], params['session_id'],
+                                           model=model, provider=provider)
         except AuthorityRefusal as exc:
             return exc.reason, (0, 0)
 

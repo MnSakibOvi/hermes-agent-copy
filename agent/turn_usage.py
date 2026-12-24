@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -279,6 +280,8 @@ def book_moa_advisor_usage(
                         completion_tokens=usage.output_tokens,
                         total_tokens=usage.total_tokens,
                     )
+                    if (progress := job_progress_for(agent)) is not None:
+                        progress.record_reported(usage)
                 if cost_delta is not None:
                     agent.session_estimated_cost_usd += cost_delta
                     agent.session_cost_status = cost_status
@@ -441,6 +444,33 @@ def _resolve_aggregator_pricing_route(
     return model, provider, base_url
 
 
+# Stream workers inherit the turn context. Delegates can inherit it too, so
+# require the actual owner before attributing a call, delta or usage report.
+job_capture: ContextVar[tuple[object, Any] | None] = ContextVar("job_capture", default=None)
+
+
+def job_progress_for(agent):
+    bound = job_capture.get()
+    return bound[1] if bound is not None and bound[0] is agent else None
+
+
+def start_job_call(agent) -> None:
+    if (progress := job_progress_for(agent)) is not None:
+        progress.start_call()
+
+
+def stream_chunk_usage(agent, usage):
+    """Both text and final, choice-free frames can carry cumulative usage."""
+    if usage and (progress := job_progress_for(agent)) is not None:
+        progress.usage(normalize_usage(usage, provider=agent.provider, api_mode=agent.api_mode), final=False)
+    return usage
+
+
+def _record_job_usage(agent, usage):
+    if (progress := job_progress_for(agent)) is not None:
+        progress.usage(usage)
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -572,6 +602,7 @@ def record_response_usage(
     canonical_usage, _cost_delta, _commit_session_id, _commit_task = _commit_response_totals(
         agent, canonical_usage, cost_result, _moa_client, _moa_entries, _duck_cost, receipt_task,
     )
+    _record_job_usage(agent, canonical_usage)
     prompt_tokens = canonical_usage.prompt_tokens
     completion_tokens = canonical_usage.output_tokens
     total_tokens = canonical_usage.total_tokens

@@ -40,6 +40,7 @@ from agent.transports.chat_completions import is_router_timeout_shim, router_tim
 from agent.fast_mode import effective_request_overrides
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
+from agent.turn_usage import start_job_call, stream_chunk_usage
 from agent.wire_projection import project_tool_calls
 from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
@@ -720,7 +721,9 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
     return next((f for f in map(get_reasoning_stale_timeout_floor, candidates) if f is not None), None)
 
 
-def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=None, stale: float | None = None):
+def _bedrock_converse_call(
+    api_kwargs: dict, *, stream: bool, on_stream_denied=None, stale: float | None = None, job_agent=None,
+):
     """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3 directly) with the
     adapter's shared recovery: a cachePoint rejection (Nova: toolConfig.tools, #97281) or a replayed sealed
     reasoning rejection resends once without the offending blocks inside the same attempt; a streaming IAM
@@ -740,6 +743,8 @@ def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=N
         retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
                         or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
         if retry_kwargs is not None:
+            if job_agent is not None:
+                start_job_call(job_agent)
             return finish(method(**retry_kwargs))
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
             return on_stream_denied(client, api_kwargs, exc)
@@ -787,7 +792,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         response = agent._anthropic_messages_create(api_kwargs, client=request_client)
     elif agent.api_mode == "bedrock_converse":
         _commit_send()
-        response = _bedrock_converse_call(api_kwargs, stream=False)
+        response = _bedrock_converse_call(api_kwargs, stream=False, job_agent=agent)
     elif agent.provider == "moa":
         # MoA is a virtual provider backed by the in-process MoAClient facade — never
         # rebuild a request-local client from the virtual metadata. After a client
@@ -2222,6 +2227,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         # One retry on an empty summary; a summary empty once its <think> block is stripped is NOT retried.
         final_response = _EMPTY_SUMMARY_RESPONSE
         for retry_count in (0, 1):
+            start_job_call(agent)
             text = attempt(retry_count)
             if not text:
                 continue
@@ -2488,7 +2494,7 @@ class _BedrockStream:
         return _on
 
     def _open_stream(self, next_api_kwargs: dict[str, Any]):
-        return api_timed_open(self.agent, _bedrock_converse_call, dict(next_api_kwargs), stream=True, stale=self.stale_timeout, on_stream_denied=self._fall_back_to_converse)
+        return api_timed_open(self.agent, _bedrock_converse_call, dict(next_api_kwargs), stream=True, stale=self.stale_timeout, on_stream_denied=self._fall_back_to_converse, job_agent=self.agent)
 
     def _fall_back_to_converse(self, client, final_kwargs: dict, exc: Exception):
         # InvokeModel-only IAM policies cannot stream; fall back inside the same Relay
@@ -2500,6 +2506,7 @@ class _BedrockStream:
             "   Grant that action to restore streaming output.\n", diagnostic=True)
         logger.info("bedrock: converse_stream denied by IAM (%s) — "
             "using non-streaming converse() on this route.", type(exc).__name__)
+        start_job_call(self.agent)
         return normalize_converse_response(client.converse(**final_kwargs))
 
     def _worker(self):
@@ -2844,11 +2851,10 @@ class _StreamingCall(StreamingWaitMonitor):
         return base, read, 30.0
 
     def _choiceless_chunk(self, diag, chunk, finish_reason):
-        """Chunk with empty ``choices`` -> ``(usage, finish_reason)``, finish marked seen. Raises
+        """Chunk with empty ``choices`` -> ``finish_reason``, finish marked seen. Raises
         ProviderStreamError for providers (DeepInfra) that send validation errors
         as in-stream chunks (choices=None + error_type/error_message), which
         would otherwise surface as a misleading EmptyStreamError plus retries."""
-        usage = chunk.usage if hasattr(chunk, "usage") and chunk.usage else None  # final usage chunk
         # Without this check the error is silently dropped and the stream ends empty → EmptyStreamError →
         # misleading "empty stream" message and pointless retries on the same bad request. (#65631)
         _err_type = getattr(chunk, "error_type", None)
@@ -2867,7 +2873,7 @@ class _StreamingCall(StreamingWaitMonitor):
         if last_one in (True, 1, "true") and finish_reason is None:
             finish_reason = "stop"
         self._mark_finish_seen(diag, finish_reason)
-        return usage, finish_reason
+        return finish_reason
 
     def _check_retry_dispatch_allowed(self, stream_attempt_id: int | None = None) -> None:
         if self._request_cancelled["value"] or self.agent._interrupt_requested:
@@ -3043,9 +3049,11 @@ class _StreamingCall(StreamingWaitMonitor):
                 continue
             model_name, response_id, upstream_provider = self._chunk_identity(
                 _diag, chunk, model_name, response_id, upstream_provider)
+            chunk_usage = stream_chunk_usage(self.agent, getattr(chunk, "usage", None))
+            if chunk_usage and (usage_obj is None or has_chat_usage_counts(chunk_usage)):
+                usage_obj = chunk_usage
             if not chunk.choices:
-                usage, finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
-                usage_obj = usage if usage and (usage_obj is None or has_chat_usage_counts(usage)) else usage_obj  # {} never replaces counts
+                finish_reason = self._choiceless_chunk(_diag, chunk, finish_reason)
                 continue
 
             choice = chunk.choices[0]
@@ -3054,8 +3062,6 @@ class _StreamingCall(StreamingWaitMonitor):
             # guard can swallow a merged finish chunk (vLLM standalone ':' tokens).
             finish_reason = _normalize_finish_reason(getattr(choice, "finish_reason", None)) or finish_reason
             self._mark_finish_seen(_diag, finish_reason)
-            if getattr(chunk, "usage", None) and (usage_obj is None or has_chat_usage_counts(chunk.usage)):
-                usage_obj = chunk.usage
 
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             # Same ``model_extra`` fallback as the non-streaming path: a reasoning-only stream
@@ -3595,26 +3601,8 @@ class _StreamingCall(StreamingWaitMonitor):
         return False
 
     def _unmask_server_error_with_nonstreaming(self, e: Exception) -> bool:
-        """One non-streaming re-issue when a 5xx killed the stream before any delta.
-
-        Some gateways validate the request only on their non-streaming path and crash
-        opaquely ("500 something went wrong") when streaming — the real 4xx, with its
-        actionable message, never reaches the user through stream retries. One
-        non-streaming probe per 60s window (timestamped on the agent: each outer retry
-        builds a fresh _StreamingCall, so an instance flag would re-probe every attempt)
-        surfaces it: on success the response is delivered for this turn WITHOUT latching
-        non-streaming (a transient gateway 500 must not permanently disable streaming);
-        on a probe 4xx that error REPLACES the opaque 5xx; any other probe failure keeps
-        the original error. The successful delivery is bracketed by its own stream
-        start/end pair (the failed attempt already emitted a terminal end), and a response
-        that cannot be replayed propagates ``e``. A held receipt is booked on the caller thread
-        first (threaded: via the handoff, whose next worker sends the probe while the stream
-        monitor still polls), so its stale check is suspended for the probe's
-        duration (the probe has its own non-streaming watchdog). Interrupts re-raise (the outer handler routes them), and a /stop that arrived before
-        this point suppresses the probe entirely — the loop's pre-retry interrupt check owns
-        that decision, so a pending stop must not buy one more request.
-        True = handled (caller must not overwrite result); False = propagate ``e``.
-        """
+        """One non-streaming re-issue per 60s window when a 5xx kills the stream before any delta.
+        Surfaces opaque 500 -> actionable 4xx without disabling streaming; books held receipts first."""
         if getattr(self.agent, "_interrupt_requested", False):
             return False
         if _streams_llamacpp(self.agent):
@@ -3640,6 +3628,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 self._book_owned_receipts()
         if self._request_cancelled["value"] or self.agent._interrupt_requested or self._route_switched_under_request():
             return False
+        start_job_call(self.agent)
         return self._issue_unmask_probe(e)
 
     def _call_wire(self, stream_attempt_id: int):
@@ -3666,6 +3655,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 if self._route_switched_under_request():
                     self.result["error"] = probe_error
                     return
+                start_job_call(self.agent)
                 if not self._issue_unmask_probe(probe_error):
                     self.result["error"] = probe_error
                 return
@@ -3675,6 +3665,8 @@ class _StreamingCall(StreamingWaitMonitor):
                 stream_attempt_id = self._start_stream_attempt()
                 # Else /stop closes the socket and the retry opens a fresh one (a full read timeout each).
                 self._check_retry_dispatch_allowed()
+                if _stream_attempt > 0:
+                    start_job_call(self.agent)
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))

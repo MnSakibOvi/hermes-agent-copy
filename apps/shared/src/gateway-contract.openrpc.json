@@ -38616,6 +38616,18 @@
             "default": null,
             "title": "Turn Isolation"
           },
+          "routed_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Routed Session Id"
+          },
           "admission_id": {
             "anyOf": [
               {

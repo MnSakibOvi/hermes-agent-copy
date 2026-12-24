@@ -98,6 +98,7 @@ def channel_compare_branch(selected_channel: str, git_cmd: list[str], root: Path
     ``None`` means the verdict is printed (the channel pins a commit); exits 1 when the channel
     cannot be resolved. An install riding its default channel only ever moves forward.
     """
+    from hermes_cli.release_channels import retrying_reads
     from hermes_cli.source_releases import _commit_is_local, resolve_source_target
     from hermes_cli.update_channel import channel_record, read_channel_config, rides_default_channel
 
@@ -105,7 +106,9 @@ def channel_compare_branch(selected_channel: str, git_cmd: list[str], root: Path
     record = channel_record(read_channel_config(), root)
     forward_only = rides_default_channel(record, selected_channel, root)
     try:
-        target = resolve_source_target(selected_channel, git_cmd, root, forward_only=forward_only)
+        # Explicit `hermes update --check` gets bounded retries; passive banner checks do not.
+        with retrying_reads():
+            target = resolve_source_target(selected_channel, git_cmd, root, forward_only=forward_only)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"✗ Could not resolve the {selected_channel} source channel: {exc}")
         sys.exit(1)

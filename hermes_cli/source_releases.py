@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -20,6 +21,34 @@ _GITHUB_ORIGIN = re.compile(
     r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE,
 )
 _SHA = re.compile(r"[0-9a-f]{40}")
+_LS_REMOTE_MAX_ATTEMPTS = 3
+_LS_REMOTE_RETRY_BACKOFF = (0.5, 1.0)
+_GIT_TRANSPORT_ERR_RE = re.compile(
+    r"could not resolve host|failed to connect|connection (?:reset|timed out|refused|aborted)|"
+    r"timed out|timeout|tls|ssl|early eof|rpc failed|network is unreachable|"
+    r"temporary failure|unable to access|http (?:5\d\d|408|429)",
+    re.IGNORECASE,
+)
+_GIT_HTTP_4XX_RE = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?|returned error|status(?:\s+code)?|response)\s*:?\s*(4\d{2})\b",
+    re.IGNORECASE,
+)
+_GIT_CERT_ERR_RE = re.compile(
+    r"certificate (?:verification failed|verify failed|has expired|problem)|"
+    r"ssl certificate problem|self[- ]signed certificate|"
+    r"unable to get local issuer certificate|unable to verify the first certificate|x509",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_transport_failure(detail: str) -> bool:
+    """True for transient network/timeout/5xx/408/429 blips; False for auth/4xx/TLS cert errors."""
+    if _GIT_CERT_ERR_RE.search(detail):
+        return False
+    for match in _GIT_HTTP_4XX_RE.finditer(detail):
+        if match.group(1) not in ("408", "429"):
+            return False
+    return bool(_GIT_TRANSPORT_ERR_RE.search(detail))
 
 
 def source_repository(git_cmd=None, cwd=None) -> str:
@@ -193,6 +222,9 @@ def _resolve_source_target(channel: str, git_cmd=None, cwd=None, *, repository=N
 
 def _describe_release_failure(failure: BaseException) -> str:
     """A transport failure names its cause (a rate limit is not "no release")."""
+    text = str(failure)
+    if text.startswith("Network error while verifying"):
+        return text
     if isinstance(failure, (urllib.error.URLError, TimeoutError)):
         from hermes_cli.github_api import describe_github_failure
 
@@ -371,19 +403,36 @@ def _resolve_release(channel: str, git_cmd=None, cwd=None, *, repository=None,
     if not isinstance(sha, str) or not _SHA.fullmatch(sha):
         raise ValueError(f"No published commit for release {tag}")
     if git_cmd is not None:
+        from hermes_cli.release_channels import _RETRY_READS
         from hermes_cli.source_check import remote_git_run
 
         ref = f"refs/tags/{tag}"
         argv = [*git_cmd, "ls-remote", "--tags", "origin", ref, ref + "^{}"]
-        result = remote_git_run(argv, cwd=cwd, timeout=60)
-        if result is None:
-            raise subprocess.TimeoutExpired(argv, 60)
-        if result.returncode:
-            raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
-        refs = dict((parts[1], parts[0]) for line in result.stdout.splitlines()
-                    if len(parts := line.split()) == 2)
-        if refs.get(ref + "^{}", refs.get(ref)) != sha:
-            raise ValueError(f"Origin tag {tag} does not match the published release commit")
+        # Explicit `hermes update` (inside retrying_reads()) rides out a slow/tail-latency
+        # transport blip; passive checks (banner, --version) stay single-shot by design.
+        max_attempts = _LS_REMOTE_MAX_ATTEMPTS if _RETRY_READS.get() else 1
+        network_failure: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            result = remote_git_run(argv, cwd=cwd, timeout=60)
+            if result is None:
+                network_failure = "git ls-remote timed out after 60 seconds"
+            elif result.returncode:
+                detail = f"{result.stderr or ''} {result.stdout or ''}".strip()
+                if not _is_transient_transport_failure(detail):
+                    raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
+                network_failure = detail[:300] or f"git exited with status {result.returncode}"
+            else:
+                refs = dict((parts[1], parts[0]) for line in result.stdout.splitlines()
+                            if len(parts := line.split()) == 2)
+                if refs.get(ref + "^{}", refs.get(ref)) != sha:
+                    raise ValueError(f"Origin tag {tag} does not match the published release commit")
+                network_failure = None
+                break
+            if attempt < max_attempts:
+                time.sleep(_LS_REMOTE_RETRY_BACKOFF[min(attempt - 1, len(_LS_REMOTE_RETRY_BACKOFF) - 1)])
+        if network_failure is not None:
+            raise ValueError(
+                f"Network error while verifying tag {tag} on origin after {max_attempts} attempt(s): {network_failure}")
     if pinned_sha is not None and sha != pinned_sha:
         raise ValueError(f"Release {tag} no longer matches its published commit")
     return tag, sha

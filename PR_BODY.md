@@ -24,7 +24,7 @@ Fixes # (new feature; no existing issue)
 - `agent/subagents/continuation.py`, `agent/turn_tool_round.py`: cap uses the child route with parent fallback and the delegation pin.
 - `agent/subagents/batch.py`, `agent/subagents/background.py`: async pool capacity is per-route — each unit carries its model, provider and route cap, and admission counts active units per (model, provider) against that route's cap, not one global count.
 - `apps/docs/content/en/user-guide/features/delegation.md`: mixed batches use the tightest runnable route's cap (documented).
-- `gateway/run_auto_resume.py`, `tools/cronjob_tools.py`, `tui_gateway/methods_session.py`: advisory capacity uses the ceiling (the TUI `max_concurrent_children` field now reports that ceiling, not the route cap).
+- `gateway/run_auto_resume.py`, `tui_gateway/methods_session.py`: advisory capacity uses the ceiling (the TUI `max_concurrent_children` field now reports that ceiling, not the route cap). `tools/cronjob_tools.py`: routeless cron units are admitted against the global cap.
 - `tools/delegate_task_tool.py`: schema `maxItems` uses the pinned route cap; the ceiling only lifts a partial pin.
 - `hermes_cli/config_defaults.py`, `cli-config.yaml.example`, docs: new config key documented.
 - Tests: per-model resolver, case/prefix normalization, ceiling, `_effective_provider`, `_route_provider`, mixed-route tightest cap, refused routes excluded, guardrail stubs (`tests/tools/test_delegate_per_model.py`).

@@ -97,6 +97,31 @@ class TestPerModelConcurrency(unittest.TestCase):
         ev.set()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
+    def test_pool_groups_inherited_routes_by_resolved_provider(self, mock_cfg):
+        import threading
+        from agent.subagents import background as ad
+        ev = threading.Event()
+        def blocker():
+            ev.wait(timeout=30)
+            return {"status": "completed", "summary": "x"}
+        # Parent A on local (cap 2) has one unit; parent B on openrouter (cap 5) sends four.
+        a1 = ad.dispatch_async_delegation(goal="a1", context=None, toolsets=None, role="leaf",
+            model="m", provider="local", cap=2, session_key="", runner=blocker, max_async_children=5)
+        for i in range(4):
+            ad.dispatch_async_delegation(goal=f"b{i}", context=None, toolsets=None, role="leaf",
+                model="m", provider="openrouter", cap=5, session_key="", runner=blocker, max_async_children=5)
+        # A's second unit must be admitted (local group 1+1=2 <= 2), not blocked by B's four.
+        a2 = ad.dispatch_async_delegation(goal="a2", context=None, toolsets=None, role="leaf",
+            model="m", provider="local", cap=2, session_key="", runner=blocker, max_async_children=5)
+        self.assertEqual(a1["status"], "dispatched")
+        self.assertEqual(a2["status"], "dispatched")
+        # A third local unit exceeds cap 2.
+        a3 = ad.dispatch_async_delegation(goal="a3", context=None, toolsets=None, role="leaf",
+            model="m", provider="local", cap=2, session_key="", runner=blocker, max_async_children=5)
+        self.assertEqual(a3["status"], "rejected")
+        ev.set()
+
+    @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_inherited_route_cap_uses_parent_provider(self, mock_cfg):
         from agent.subagents.config import _route_provider, _get_max_concurrent_children
         cfg = {"max_concurrent_children": 10,

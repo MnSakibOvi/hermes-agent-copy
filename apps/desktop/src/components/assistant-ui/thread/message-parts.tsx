@@ -2,6 +2,7 @@ import {
   type ReasoningMessagePartComponent,
   type TextMessagePartProps,
   type ToolCallMessagePartProps,
+  useAui,
   useAuiState,
   useMessagePartReasoning,
   useMessagePartText
@@ -30,6 +31,7 @@ import { formatElapsed, useElapsedSeconds, useMeasuredDuration } from '@/compone
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { GeneratedImage } from '@/components/chat/generated-image-result'
 import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
+import { CopyButton } from '@/components/ui/copy-button'
 import { useI18n } from '@/i18n'
 import { mcpTargets, toolLabels } from '@/lib/connector-tools'
 import { generatedImageFromResult } from '@/lib/generated-images'
@@ -244,6 +246,7 @@ const TimelineMarkdownText: FC<TimelineTextPartProps> = ({ completedAt, timestam
 const ThinkingDisclosure: FC<{
   children: ReactNode
   completedAt?: number
+  copyText: () => string
   messageRunning?: boolean
   pending?: boolean
   /** One line of the thought itself, trailing the label so the row says what is being thought about. */
@@ -252,7 +255,7 @@ const ThinkingDisclosure: FC<{
   // Required: the block's duration is remembered against this key, so a
   // component that mounts after the block finished can still report it.
   timerKey: string
-}> = ({ children, completedAt, messageRunning = false, pending = false, snippet, timestamp, timerKey }) => {
+}> = ({ children, completedAt, copyText, messageRunning = false, pending = false, snippet, timestamp, timerKey }) => {
   const { t } = useI18n()
   const setupGuide = useStore($setupGuideOnboarding)
   const sessionId = useStore(useSessionView().$runtimeId)
@@ -370,6 +373,9 @@ const ThinkingDisclosure: FC<{
       ref={enterRef}
     >
       <ScaffoldRow
+        action={
+          <CopyButton appearance="icon" buttonSize="icon-xs" label={t.assistant.tool.copyContent} text={copyText} />
+        }
         onToggle={() => setUserOpen(!open)}
         open={open}
         trailing={
@@ -424,6 +430,7 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
   endIndex,
   startIndex
 }) => {
+  const aui = useAui()
   const showReasoning = useStore($showReasoning)
   const messageId = useAuiState(s => s.message.id)
   // The turn's list key, not its id: settling re-reads the turn under its stored
@@ -487,6 +494,19 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
     return null
   }
 
+  // Read the complete current block on demand, without subscribing to its streamed text.
+  const copyText = () =>
+    aui
+      .message()
+      .getState()
+      .parts.slice(Math.max(0, startIndex), endIndex + 1)
+      .flatMap(part =>
+        part.type === 'reasoning' && typeof part.text === 'string' && hasReadableReasoning(part.text)
+          ? [reasoningDisplayText(part.text)]
+          : []
+      )
+      .join('\n\n')
+
   return (
     // Keyed per block, not per message: the timer registry hands every caller
     // of a key the same origin, so a turn that thinks three separate times used
@@ -494,6 +514,7 @@ const ReasoningAccordionGroup: FC<{ children?: ReactNode; endIndex: number; star
     // report the running total as each block's duration.
     <ThinkingDisclosure
       completedAt={completedAt}
+      copyText={copyText}
       messageRunning={messageRunning}
       pending={pending}
       snippet={snippet}
@@ -540,7 +561,6 @@ function clipGraphemes(text: string, max: number, end: 'head' | 'tail'): string 
 
   return ''
 }
-
 
 /** One readable line of reasoning: markdown markers stripped. Settled, the opening of its first
  *  line; live, the TAIL of its newest line, so a model reasoning in one long paragraph visibly

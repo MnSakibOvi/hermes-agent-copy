@@ -881,7 +881,7 @@ def _drop_unsubmitted(record: dict[str, Any], *, confirmed: bool) -> bool:
 
 
 @contextmanager
-def registered_dispatches(units, *, max_async_children, capacity_error, unwithdrawn=None):
+def registered_dispatches(units, *, max_async_children, unwithdrawn=None):
     """Register every unit passed in, in ONE durable write before any of them starts, then yield
     ``submit(delegation_id, runner)``. A refused registration yields a ``submit`` that answers that refusal;
     on exit every registered unit that was not submitted is withdrawn, and the ID of each withdrawal that
@@ -893,7 +893,7 @@ def registered_dispatches(units, *, max_async_children, capacity_error, unwithdr
             return
         now = time.time()
         records = [_dispatch_record(dispatched_at=now, **fields) for fields in units]
-        live_units, refusal = _register_dispatch(records, max_async_children, capacity_error)
+        live_units, refusal = _register_dispatch(records, max_async_children)
         if refusal is not None:
             yield lambda _delegation_id, _runner: refusal
             return
@@ -930,13 +930,13 @@ def _log_dispatched(record: dict[str, Any]) -> None:
                     delegation_id, session_key, (record["goal"] or "")[:80])
 
 
-def _dispatch(*, runner, max_async_children, capacity_error, **kwargs) -> dict[str, Any]:
-    with registered_dispatches([kwargs], max_async_children=max_async_children, capacity_error=capacity_error) as submit:
+def _dispatch(*, runner, max_async_children, **kwargs) -> dict[str, Any]:
+    with registered_dispatches([kwargs], max_async_children=max_async_children) as submit:
         return submit(kwargs["delegation_id"], runner)
 
 
 def _register_dispatch(
-    records: list[dict[str, Any]], max_async_children: int, capacity_error: str,
+    records: list[dict[str, Any]], max_async_children: int,
 ) -> tuple[int, Optional[dict[str, str]]]:
     """Capacity check + insert of every record happen under ONE lock hold so concurrent dispatches can't both
     pass the check and exceed the cap. At capacity the call is REJECTED (never queued) so a runaway model can't
@@ -1115,11 +1115,7 @@ def dispatch_async_delegation(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn,
-        provider=provider, cap=cap,
-        capacity_error=(
-            f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), or run this task synchronously (background=false). "
-            "Raise delegation.max_concurrent_children in config.yaml to allow more concurrent background subagents."))
+        provider=provider, cap=cap)
 
 
 def _batch_goal(goals, task_indexes):
@@ -1133,11 +1129,7 @@ def registered_batch(units, *, goals, context, role, max_async_children, toolset
     fields = [dict(**unit, goal=_batch_goal(goals, unit["task_indexes"]), goals=goals, context=context,
                    role=role, toolsets=toolsets, slot_key=slot_key, **routing) for unit in units]
     return registered_dispatches(
-        fields, max_async_children=max_async_children, unwithdrawn=unwithdrawn,
-        capacity_error=(
-            f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
-            "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
-            "config.yaml to allow more concurrent background units."))
+        fields, max_async_children=max_async_children, unwithdrawn=unwithdrawn)
 
 
 def dispatch_async_delegation_batch(

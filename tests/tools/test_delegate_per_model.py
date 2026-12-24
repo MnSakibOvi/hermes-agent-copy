@@ -119,6 +119,8 @@ class TestPerModelConcurrency(unittest.TestCase):
         a3 = ad.dispatch_async_delegation(goal="a3", context=None, toolsets=None, role="leaf",
             model="m", provider="local", cap=2, session_key="", runner=blocker, max_async_children=5)
         self.assertEqual(a3["status"], "rejected")
+        self.assertIn("on route", a3["error"])
+        self.assertIn("cap 2", a3["error"])
         ev.set()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)

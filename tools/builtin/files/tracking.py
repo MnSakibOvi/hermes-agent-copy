@@ -229,9 +229,8 @@ def _view_metadata_drifted(path: str, view: file_state.View) -> bool:
     return ":".join(str(x) for x in meta) != prefix
 
 
-def reset_file_dedup(task_id: str | None = None):
-    """Advance the read-dedup generation after context compression.
-
+def reset_file_dedup(task_id: str | None = None, *, preserve_views: bool = False):
+    """Advance the read-dedup generation after compression or rewind.
     Preserves ``dedup`` metadata and valid ledger views whose host file metadata still
     matches; drops views whose file changed underneath (stat runs outside all locks).
     """
@@ -248,7 +247,8 @@ def reset_file_dedup(task_id: str | None = None):
                 task_data["dedup_hits"].clear()
             task_data.setdefault("dedup_generation_reads", set()).clear()
 
-    file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
+    if not preserve_views:  # A rewind must retain evidence for stale-file warnings.
+        file_state.get_ledger().drop_views_matching(_view_metadata_drifted, task_id=task_id)
 
 
 def notify_other_tool_call(task_id: str = "default"):

@@ -29,6 +29,26 @@ _GIT_TRANSPORT_ERR_RE = re.compile(
     r"temporary failure|unable to access|http (?:5\d\d|408|429)",
     re.IGNORECASE,
 )
+_GIT_HTTP_4XX_RE = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?|returned error|status(?:\s+code)?|response)\s*:?\s*(4\d{2})\b",
+    re.IGNORECASE,
+)
+_GIT_CERT_ERR_RE = re.compile(
+    r"certificate (?:verification failed|verify failed|has expired|problem)|"
+    r"ssl certificate problem|self[- ]signed certificate|"
+    r"unable to get local issuer certificate|unable to verify the first certificate|x509",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_transport_failure(detail: str) -> bool:
+    """True for transient network/timeout/5xx/408/429 blips; False for auth/4xx/TLS cert errors."""
+    if _GIT_CERT_ERR_RE.search(detail):
+        return False
+    for match in _GIT_HTTP_4XX_RE.finditer(detail):
+        if match.group(1) not in ("408", "429"):
+            return False
+    return bool(_GIT_TRANSPORT_ERR_RE.search(detail))
 
 
 def source_repository(git_cmd=None, cwd=None) -> str:
@@ -398,7 +418,7 @@ def _resolve_release(channel: str, git_cmd=None, cwd=None, *, repository=None,
                 network_failure = "git ls-remote timed out after 60 seconds"
             elif result.returncode:
                 detail = f"{result.stderr or ''} {result.stdout or ''}".strip()
-                if not _GIT_TRANSPORT_ERR_RE.search(detail):
+                if not _is_transient_transport_failure(detail):
                     raise subprocess.CalledProcessError(result.returncode, argv, result.stdout, result.stderr)
                 network_failure = detail[:300] or f"git exited with status {result.returncode}"
             else:

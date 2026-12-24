@@ -13,7 +13,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 from urllib.parse import quote
 import urllib.error
 import urllib.request
@@ -26,6 +26,12 @@ UPDATE_AVAILABLE_NO_COUNT = -1
 _UPDATE_CHECK_CACHE_SECONDS = 24 * 3600
 _UPDATE_CHECK_FAILURE_CACHE_SECONDS = 3600
 _UPDATE_CHECK_NETWORK_FAILURE_CACHE_SECONDS = 120
+# Substrings from describe_github_failure / _describe_release_failure for transient network faults.
+_TRANSIENT_NETWORK_MSG_PARTS = (
+    "network error",
+    "api.github.com did not answer",
+    "connection to api.github.com failed",
+)
 # Only pure HTTP transport tuning keys are replayed for remote read-only probes. Execution-
 # relevant keys (extraHeader, credential helpers, sshCommand, hooks, protocol.*) stay isolated.
 _HTTP_TRANSPORT_KEY_RE = re.compile(
@@ -379,7 +385,9 @@ def _cached_status(cache_file: Path, identity: dict, now: float) -> Optional[dic
             and isinstance(cached.get("status"), dict) and cached["status"].get("supported") is True):
         return None
     status = cached.get("status", {})
-    is_network_failure = status.get("error") and "network error" in str(status.get("message", "")).lower()
+    msg = str(status.get("message", "")).lower()
+    is_network_failure = bool(status.get("error")) and any(
+        part in msg for part in _TRANSIENT_NETWORK_MSG_PARTS)
     ttl = (_UPDATE_CHECK_NETWORK_FAILURE_CACHE_SECONDS if is_network_failure
            else _UPDATE_CHECK_FAILURE_CACHE_SECONDS if status.get("error")
            else _UPDATE_CHECK_CACHE_SECONDS)

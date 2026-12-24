@@ -157,3 +157,71 @@ def test_network_failure_cache_ttl_is_120s_while_other_failures_stay_3600s(tmp_p
 
     cache_file.write_text(json.dumps({"identity": ident, "ts": now - 130, "status": other_status}), encoding="utf-8")
     assert source_check._cached_status(cache_file, ident, now) == other_status
+
+
+@pytest.mark.parametrize("stderr", [
+    "fatal: unable to access 'https://github.com/x': The requested URL returned error: 403",
+    "fatal: unable to access 'https://github.com/x': Received HTTP 403",
+    "fatal: unable to access 'https://github.com/x': CONNECT tunnel failed, response 407",
+    "HTTP/1.1 407 Proxy Authentication Required",
+    "fatal: unable to access 'https://github.com/x': SSL certificate problem: self-signed certificate in certificate chain",
+    "fatal: unable to access 'https://github.com/x': SSL_connect error: unable to get local issuer certificate",
+])
+def test_http_4xx_and_tls_cert_errors_never_retry_or_say_network_error(monkeypatch, stderr):
+    calls = []
+    monkeypatch.setattr(source_check, "remote_git_run",
+                        lambda *a, **k: calls.append(1) or _completed(128, stderr=stderr))
+    monkeypatch.setattr(source_releases.time, "sleep", lambda s: pytest.fail("must not back off on non-transient error"))
+    p1, p2, p3 = _patched_release_metadata()
+    with p1, p2, p3, retrying_reads():
+        with pytest.raises(subprocess.CalledProcessError):
+            source_releases._resolve_release("stable", ["git"], None, repository="NousResearch/hermes-agent", pointer=False)
+    assert len(calls) == 1
+
+
+def test_http_429_and_408_are_still_retried(monkeypatch):
+    calls = []
+    outcomes = [
+        _completed(128, stderr="fatal: unable to access 'https://github.com/x': The requested URL returned error: 429"),
+        _completed(0, stdout=f"{SHA}\trefs/tags/{TAG}\n"),
+    ]
+    monkeypatch.setattr(source_check, "remote_git_run",
+                        lambda *a, **k: calls.append(1) or outcomes[len(calls) - 1])
+    monkeypatch.setattr(source_releases.time, "sleep", lambda s: None)
+    p1, p2, p3 = _patched_release_metadata()
+    with p1, p2, p3, retrying_reads():
+        tag, sha = source_releases._resolve_release("stable", ["git"], None, repository="NousResearch/hermes-agent", pointer=False)
+    assert (tag, sha) == (TAG, SHA) and len(calls) == 2
+
+
+def test_github_api_timeout_and_connection_failure_use_120s_cache_ttl(tmp_path):
+    cache_file = tmp_path / "status.json"
+    ident = {"repo": "x"}
+    now = 1_000_000.0
+    for msg in ("api.github.com did not answer within 10 seconds.",
+                "Connection to api.github.com failed (timed out) — check your connection, firewall or proxy."):
+        st = {"supported": True, "error": "release-unavailable", "message": f"Could not resolve the stable source channel: {msg}"}
+        cache_file.write_text(json.dumps({"identity": ident, "ts": now - 110, "status": st}), encoding="utf-8")
+        assert source_check._cached_status(cache_file, ident, now) == st
+        cache_file.write_text(json.dumps({"identity": ident, "ts": now - 130, "status": st}), encoding="utf-8")
+        assert source_check._cached_status(cache_file, ident, now) is None
+
+
+def test_explicit_update_check_enters_retrying_reads(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from hermes_cli import update_cmd_check
+    from hermes_cli.release_channels import _RETRY_READS
+
+    seen = []
+
+    def fake_resolve(*a, **k):
+        seen.append(_RETRY_READS.get())
+        return SimpleNamespace(commit=None, branch="main")
+
+    monkeypatch.setattr("hermes_cli.source_releases.resolve_source_target", fake_resolve)
+    monkeypatch.setattr("hermes_cli.update_channel.read_channel_config", lambda *a, **k: {})
+    monkeypatch.setattr("hermes_cli.update_channel.channel_record", lambda *a, **k: {})
+    monkeypatch.setattr("hermes_cli.update_channel.rides_default_channel", lambda *a, **k: False)
+    out = update_cmd_check.channel_compare_branch("main", ["git"], tmp_path)
+    assert out == "main" and seen == [True]
+    assert _RETRY_READS.get() is False

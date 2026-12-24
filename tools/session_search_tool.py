@@ -25,7 +25,7 @@ from agent.message_metadata import DATA_USE
 from agent.redact import redact_derived_text
 from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
-from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRead, TranscriptRow, TranscriptView
+from persistence.conversation.messages import MessageRecord, MessageStorageState, TranscriptRow
 from persistence.conversation.search import SearchHit, SearchSort, SenderScope
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
 from tools.connectors.data_use import record_data_use
@@ -292,7 +292,7 @@ def _is_search_echo(persistence, hit: SearchHit) -> bool:
     query words because an earlier agent *searched* for them, not because it did the work."""
     if hit.role != "assistant" or not hit.session_id or not hit.message_id:
         return False
-    view = _quiet(lambda: persistence.messages.read_around(hit.session_id, hit.message_id, window=0), None,
+    view = _quiet(lambda: persistence.messages.read_around(hit.session_id, hit.message_id, window=0, exclude_rewound=True), None,
                   "search-echo lookup failed for %s", hit.message_id)
     row = next((m for m in (view.window if view else ()) if m.id == hit.message_id), None)
     if row is None or _content_text(row.content).strip() or not row.tool_calls:
@@ -519,7 +519,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
                       "get_messages failed for title match %s", session_id)
     anchor_id = messages[0].id if messages else None
     view = None if anchor_id is None else _quiet(
-        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=5, bookend=3), None,
+        lambda: persistence.messages.read_anchored_view(session_id, anchor_id, window=5, bookend=3, exclude_rewound=True), None,
         "get_anchored_view failed for title match %s/%s", session_id, anchor_id)
     title = redact_derived_text((session_meta and session_meta.title) or title_query)
     # Same caps as FTS hits (_bookend / _hydrate_hit): a title match is a discovery entry too.
@@ -598,7 +598,7 @@ def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: 
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
     try:
-        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
+        view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3, exclude_rewound=True)
     except Exception as e:
         logging.warning("get_anchored_view failed for %s/%s: %s", hit_sid, msg_id, e, exc_info=True)
         return None
@@ -977,17 +977,12 @@ def _snap_to_nearest(persistence, session_id: str, anchor: int, window: int, cur
     Message ids are global and increasing, so a guessed id between two of this session's ids (models
     pick one to reach the middle of a truncated read) still names a position: scroll there instead of
     failing and inviting another guess. The snapped row passes the same live-context guard."""
-    def _first(request):
-        rows = persistence.messages.read_transcript(session_id, request)
-        return rows[0].id if rows else None
-    nearest = _quiet(lambda: _first(TranscriptRead(view=TranscriptView.ALL, after_id=MessageId(anchor), limit=1)), None,
-                     "nearest-anchor lookup failed for %s", session_id) or _quiet(
-        lambda: _first(TranscriptRead(view=TranscriptView.ALL, latest=True, limit=1)), None,
-        "nearest-anchor lookup failed for %s", session_id)
+    nearest = _quiet(lambda: persistence.messages.nearest_recall_id(session_id, MessageId(anchor)), None,
+                     "nearest-anchor lookup failed for %s", session_id)
     if not nearest or (current_session_id and _anchor_in_live_context(
             persistence, _get_message_storage_state(persistence, nearest), session_id, current_session_id)):
         return None
-    view = _quiet(lambda: persistence.messages.read_around(session_id, nearest, window=window), None,
+    view = _quiet(lambda: persistence.messages.read_around(session_id, nearest, window=window, exclude_rewound=True), None,
                   "nearest-anchor get_messages_around failed for %s", session_id)
     return (nearest, view) if view and view.window else None
 
@@ -1008,7 +1003,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     session_meta = _get_session_meta(persistence, session_id)
     if not session_meta or not _in_scope(persistence, scope, session_id, session_meta):
         return tool_error(f"session_id not found: {session_id}", success=False)
-    view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window),
+    view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window, exclude_rewound=True),
                       "get_messages_around failed: %s", "failed to load messages")
     if err:
         return err
@@ -1018,7 +1013,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
         # Lineage rebind: the caller paired a parent session_id with a message id
         # living in a descendant — serve the owner's window transparently.
         rebind_view = _same_lineage(persistence, session_id, owning) and _in_scope(persistence, scope, owning) and _quiet(
-            lambda: persistence.messages.read_around(owning, around_message_id, window=window),
+            lambda: persistence.messages.read_around(owning, around_message_id, window=window, exclude_rewound=True),
             None, "rebind get_messages_around failed: %s", with_exc=True)
         if rebind_view and rebind_view.window:
             extra["warning"] = (f"around_message_id {around_message_id} lives in {owning} "

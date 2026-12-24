@@ -48,6 +48,7 @@ from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
 from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
+from ._store.uid_projection import RECALL_VISIBLE_SQL
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
 from ._store.todo import get_latest_todo_result
 from ._store.tool_preview import get_display_message
@@ -661,18 +662,31 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return assert_resume_safe(holder, session_id, max_messages, tip_only=tip_only)
 
-    def read_around(self, session_id: SessionId, anchor: MessageId, *, window: int = 5) -> AnchoredWindow:
+    def nearest_recall_id(self, session_id: SessionId, anchor: MessageId) -> Optional[MessageId]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id), holder._read_ctx() as conn:
+            row = conn.execute(f"SELECT id FROM messages m WHERE session_id = ? AND id > ? AND {RECALL_VISIBLE_SQL} ORDER BY id LIMIT 1",
+                               (session_id, anchor)).fetchone()
+            if row is None:
+                row = conn.execute(f"SELECT id FROM messages m WHERE session_id = ? AND {RECALL_VISIBLE_SQL} ORDER BY id DESC LIMIT 1",
+                                   (session_id,)).fetchone()
+            return MessageId(row[0]) if row else None
+
+    def read_around(self, session_id: SessionId, anchor: MessageId, *, window: int = 5,
+                    exclude_rewound: bool = False) -> AnchoredWindow:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            around = get_messages_around(holder, session_id, anchor, window=window)
+            around = get_messages_around(holder, session_id, anchor, window=window, exclude_rewound=exclude_rewound)
         return AnchoredWindow(window=tuple(_message_record(r) for r in around["window"]),
                               before=around["messages_before"], after=around["messages_after"])
 
     def read_anchored_view(self, session_id: SessionId, anchor: MessageId, *, window: int = 5, bookend: int = 3,
-                           keep_roles: Optional[tuple[str, ...]] = ("user", "assistant")) -> AnchoredView:
+                           keep_roles: Optional[tuple[str, ...]] = ("user", "assistant"),
+                           exclude_rewound: bool = False) -> AnchoredView:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            view = get_anchored_view(holder, session_id, anchor, window=window, bookend=bookend, keep_roles=keep_roles)
+            view = get_anchored_view(holder, session_id, anchor, window=window, bookend=bookend, keep_roles=keep_roles,
+                                     exclude_rewound=exclude_rewound)
         return AnchoredView(
             window=tuple(_message_record(r) for r in view["window"]), before=view["messages_before"],
             after=view["messages_after"], bookend_start=tuple(_message_record(r) for r in view["bookend_start"]),

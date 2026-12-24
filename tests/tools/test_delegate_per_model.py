@@ -97,6 +97,14 @@ class TestPerModelConcurrency(unittest.TestCase):
         ev.set()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
+    def test_inherited_route_cap_uses_parent_provider(self, mock_cfg):
+        from agent.subagents.config import _route_provider, _get_max_concurrent_children
+        cfg = {"max_concurrent_children": 10,
+               "max_concurrent_children_by_model": {"local:m": 2}}
+        parent = types.SimpleNamespace(provider="local", requested_provider=None)
+        self.assertEqual(_get_max_concurrent_children("m", _route_provider({}, parent), config=cfg), 2)
+
+    @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_route_provider_skips_bare_custom_parent(self, mock_cfg):
         from agent.subagents.config import _route_provider
         parent = types.SimpleNamespace(provider="custom", requested_provider=None)

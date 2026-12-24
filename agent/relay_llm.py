@@ -8,6 +8,7 @@ import contextvars
 import inspect
 import json
 import logging
+import threading
 from collections.abc import Callable, Iterator
 from functools import partial
 from types import SimpleNamespace
@@ -25,6 +26,9 @@ _LogicalCall = tuple[relay_runtime.RelayTurnContext, Any, str]
 # Bound for awaiting a Relay stream's aclose() on the private loop: a wedged
 # close must not hang the worker thread or hold the runtime lease forever.
 _ACLOSE_TIMEOUT = 10.0
+
+# Bound for a chunk reader to unwind once its socket was shut down (normally milliseconds).
+_READER_UNWIND_TIMEOUT = 2.0
 
 
 # api_mode -> (Relay operation name, codec class name on ``relay.codecs``)
@@ -304,12 +308,29 @@ def _aclose_on_loop(loop: asyncio.AbstractEventLoop, stream: Any) -> bool:
     return True
 
 
-def _next_provider_chunk(callback: Callable[..., Any], raw_iterator: Any) -> tuple[Any, bool]:
+def _next_provider_chunk(
+    callback: Callable[..., Any], raw_iterator: Any, reader_idle: threading.Event,
+) -> tuple[Any, bool]:
     """Read one synchronous provider chunk without leaking StopIteration through a Future."""
+    reader_idle.clear()  # on this thread: a queued read that gets cancelled never runs, so it stays idle
     try:
         return callback(next, raw_iterator), False
     except StopIteration:
         return None, True
+    finally:
+        reader_idle.set()
+
+
+def _shutdown_stream_socket(raw_stream: Any) -> bool:
+    """Wake the thread reading ``raw_stream`` by shutting down (never closing) its socket.
+    False when it has none to shut down (a plain generator, a non-httpx SDK)."""
+    from agent.agent_runtime_helpers import _shutdown_socket
+    from agent.auxiliary_stream_watchdog import _stream_socket
+    sock = _stream_socket(raw_stream)
+    if sock is None:
+        return False
+    _shutdown_socket(sock)
+    return True
 
 
 class ManagedLlmStream(Iterator[Any]):
@@ -341,6 +362,8 @@ class ManagedLlmStream(Iterator[Any]):
         self._completed_response_predicate = completed_response_predicate
         self._raw_chunks: list[tuple[Any, Any]] = []
         self._prefetched_chunks: list[Any] = []
+        self._reader_idle = threading.Event()  # cleared while a worker thread reads the provider stream
+        self._reader_idle.set()
         attempt = _ManagedAttempt.resolve(session_id, request, metadata, name=name, model_name=model_name)
         if attempt is None:
             self._start_unmanaged(request)
@@ -360,6 +383,24 @@ class ManagedLlmStream(Iterator[Any]):
             self._on_stream_created(raw_stream)
         self._stream = iter(raw_stream)
 
+    def _close_raw_stream(self, close: Callable[[], Any]) -> None:
+        """Close the managed provider stream, never under its own reader. That frees the FD number the
+        reader's TLS read still polls; once another socket takes it the read spins forever (#174256)."""
+        if (
+            not self._reader_idle.is_set() and _shutdown_stream_socket(self._raw_stream_resource)
+            and not self._reader_idle.wait(_READER_UNWIND_TIMEOUT)
+        ):
+            logger.warning("Provider stream reader still busy %ss after its socket was shut down; leaving it unclosed",
+                           _READER_UNWIND_TIMEOUT)
+            return
+        close()
+
+    def _stop_reader(self) -> None:
+        """Wake a reader that Relay's own close did not reach."""
+        raw_stream, self._raw_stream_resource = self._raw_stream_resource, None
+        if not self._reader_idle.is_set():
+            _shutdown_stream_socket(raw_stream)
+
     async def _provider_stream(self, attempt: _ManagedAttempt, next_request: Any):
         """Relay's provider callback: run the factory and yield JSON-encoded chunks."""
         run_callback = partial(attempt.run_callback, scope_stack=attempt.callback_stack())
@@ -371,6 +412,7 @@ class ManagedLlmStream(Iterator[Any]):
                 self.final_response = raw_stream
                 self._provider_completed = True
                 return
+            self._raw_stream_resource = raw_stream
             if self._on_stream_created is not None:
                 run_callback(self._on_stream_created, raw_stream)
             raw_iterator = run_callback(iter, raw_stream)
@@ -378,7 +420,8 @@ class ManagedLlmStream(Iterator[Any]):
                 # Off the loop: Relay pulls the next provider chunk before it hands over the
                 # current one, so a blocking read here withholds each chunk until the provider
                 # sends the next. Text vanishes for every provider pause and a steer aborts it.
-                chunk, exhausted = await asyncio.to_thread(_next_provider_chunk, run_callback, raw_iterator)
+                chunk, exhausted = await asyncio.to_thread(
+                    _next_provider_chunk, run_callback, raw_iterator, self._reader_idle)
                 if exhausted:
                     break
                 if self._accept_chunk is not None and not run_callback(self._accept_chunk, chunk):
@@ -394,7 +437,7 @@ class ManagedLlmStream(Iterator[Any]):
             close = getattr(raw_stream, "close", None)
             if callable(close):
                 try:
-                    run_callback(close)
+                    self._close_raw_stream(partial(run_callback, close))
                 except BaseException as exc:
                     self._close_error = exc
                     raise
@@ -437,6 +480,7 @@ class ManagedLlmStream(Iterator[Any]):
                 return
             try:
                 if self._loop is not None:
+                    self._stop_reader()
                     self._finish_logical("cancelled" if _is_cancellation(exc) else "failed", error=exc)
                     self._loop.close()
             finally:
@@ -597,6 +641,7 @@ class ManagedLlmStream(Iterator[Any]):
                     close_loop = _aclose_on_loop(loop, self._stream)
                 except Exception as exc:
                     self._keep_first_close_error(exc)
+                self._stop_reader()
             self._finish_logical(logical_outcome, error)
             if close_loop:
                 loop.close()

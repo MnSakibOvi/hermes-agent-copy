@@ -1,10 +1,30 @@
 """Tests for delegation.max_concurrent_children_by_model (per-route cap)."""
 import json
+import time
 import types
 import unittest
 from unittest.mock import patch
 
 from agent.subagents.config import _get_max_concurrent_children, _get_max_concurrent_children_ceiling
+
+
+def _drain_pool():
+    """Wait for async pool threads to finish and clear their state so sibling tests see a clean pool."""
+    from agent.subagents import background as ad
+    from terminal_backends.process_registry import process_registry
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        with ad._records_lock:
+            active = [r for r in ad._records.values() if r.get("status") in ad._ACTIVE_STATES]
+            if not active:
+                ad._records.clear()
+                break
+        time.sleep(0.05)
+    while not process_registry.completion_queue.empty():
+        try:
+            process_registry.completion_queue.get_nowait()
+        except Exception:
+            break
 
 
 def _make_mock_parent(depth=0):
@@ -95,6 +115,7 @@ class TestPerModelConcurrency(unittest.TestCase):
         self.assertEqual(r3["status"], "dispatched")
         self.assertEqual(r4["status"], "rejected")
         ev.set()
+        _drain_pool()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_pool_groups_inherited_routes_by_resolved_provider(self, mock_cfg):
@@ -122,6 +143,7 @@ class TestPerModelConcurrency(unittest.TestCase):
         self.assertIn("on route", a3["error"])
         self.assertIn("cap 2", a3["error"])
         ev.set()
+        _drain_pool()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_inherited_route_cap_uses_parent_provider(self, mock_cfg):

@@ -33,7 +33,6 @@ from agent.subagents.child_run import (
     _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _Heartbeat, _validate_child_output_schema,
 )
 from agent.subagents.config import (
-    _effective_provider,
     _get_max_concurrent_children,
     _get_max_concurrent_children_ceiling,
     _route_provider,

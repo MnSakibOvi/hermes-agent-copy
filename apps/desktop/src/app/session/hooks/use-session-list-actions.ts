@@ -25,6 +25,7 @@ import {
 } from '@/store/layout'
 import { captureMembershipWriteEpoch, keepLandedPortalMemberships } from '@/store/portal-projects-sync'
 import { messagingTotalsKey, normalizeProfileKey, sidebarProfileForScope } from '@/store/profile'
+import { $remoteLaunchPicture, onRemoteLaunchLiveSessions } from '@/store/remote-launch'
 import {
   $messagingSessions,
   $selectedStoredSessionId,
@@ -195,13 +196,13 @@ interface RefreshSnapshot {
 function openRefreshSnapshot(sessionProfile: string): RefreshSnapshot {
   const scope = sidebarSnapshotScopeForProfile(sessionProfile)
 
-  if (scope) {
+  if (scope && !$remoteLaunchPicture.get()) {
     ensureSidebarSnapshotForScope(scope)
   }
 
   return {
     live: scope !== null && isSidebarSnapshotLive(scope),
-    painted: scope !== null && isSidebarSnapshotPainted(scope),
+    painted: (scope !== null && isSidebarSnapshotPainted(scope)) || $remoteLaunchPicture.get() !== null,
     scope
   }
 }
@@ -218,12 +219,12 @@ function retargetRefreshSnapshot(snapshot: RefreshSnapshot, sessionProfile: stri
 
   snapshot.scope = scope
 
-  if (scope) {
+  if (scope && !$remoteLaunchPicture.get()) {
     ensureSidebarSnapshotForScope(scope)
   }
 
   snapshot.live = scope !== null && isSidebarSnapshotLive(scope)
-  snapshot.painted = scope !== null && isSidebarSnapshotPainted(scope)
+  snapshot.painted = (scope !== null && isSidebarSnapshotPainted(scope)) || $remoteLaunchPicture.get() !== null
 }
 
 /** Whether a refresh should arm the sidebar's loading flag: initial empty loads
@@ -299,11 +300,15 @@ function markSnapshotIfAuthoritative(args: {
   sessionProfile: string
   snapshot: RefreshSnapshot
 }): void {
-  if (args.snapshot.scope === null) {
+  if (args.errors?.length && (args.recentsSessions?.length ?? 0) === 0) {
     return
   }
 
-  if (args.errors?.length && (args.recentsSessions?.length ?? 0) === 0) {
+  if (args.snapshot.scope === null || sidebarSnapshotScopeForProfile(args.sessionProfile) === args.snapshot.scope) {
+    onRemoteLaunchLiveSessions()
+  }
+
+  if (args.snapshot.scope === null) {
     return
   }
 

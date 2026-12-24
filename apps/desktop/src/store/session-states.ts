@@ -390,9 +390,7 @@ async function checkLiveTurn(runtimeId: string): Promise<LiveTurnVerdict> {
   }
 
   try {
-    // Owner-routed: a turn in another profile's pane is answered by the
-    // backend running it, not by whichever gateway this window shows. An
-    // unresolved owner throws, which counts as no answer.
+    // Ask the turn's owner, not the window's gateway. Unresolved owners throw and count as unknown.
     const response = await requestForOwnedSession<LiveTurnStatusResponse>(
       runtimeId,
       backend.request,
@@ -407,8 +405,7 @@ async function checkLiveTurn(runtimeId: string): Promise<LiveTurnVerdict> {
   }
 }
 
-/** Write through the wiring cache when it holds the runtime, so the cache,
- *  the focused view, and tile mirrors agree (#93059); otherwise the mirror. */
+/** Prefer the cache over the mirror to keep the focused view and tiles in sync (#93059). */
 function writeSessionState(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState) {
   if (sessionTileDelegate()?.updateHeldSession?.(runtimeId, updater)) {
     return
@@ -421,9 +418,12 @@ function writeSessionState(runtimeId: string, updater: (state: ClientSessionStat
   }
 }
 
-/** The backend reported the turn over and its end events never arrived. Settle
- *  it like the running=false edge: nothing is interrupted, the kept stream
- *  bubble is remembered so a late message.complete settles onto it. */
+export function setSessionYoloState(runtimeId: string, yolo: boolean) {
+  writeSessionState(runtimeId, state => (state.yolo === yolo ? state : { ...state, yolo }))
+}
+
+/** Recover missing end events like running=false, without interrupting the turn.
+ *  Remember the stream bubble so a late message.complete settles onto it. */
 function settleEndedLiveTurn(runtimeId: string) {
   const occurredAt = Date.now() / 1000
 

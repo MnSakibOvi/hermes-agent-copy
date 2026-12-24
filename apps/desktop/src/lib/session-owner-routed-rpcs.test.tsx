@@ -86,6 +86,7 @@ describe('session_id RPCs go to the session owner, not the ambient socket', () =
     })
 
     await expect(setSessionYolo(ambientRequest as never, RUNTIME, true)).resolves.toBe(true)
+    expect($sessionStates.get()[RUNTIME]?.yolo).toBe(true)
 
     expect(ambientRequest).not.toHaveBeenCalled()
     expect(mocks.requestGatewayForAgent).toHaveBeenCalledWith('local', 'research', 'config.set', {

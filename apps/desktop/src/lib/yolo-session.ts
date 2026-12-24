@@ -1,6 +1,6 @@
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, setYoloActive } from '@/store/session'
-import { requestForOwnedSession } from '@/store/session-states'
+import { requestForOwnedSession, setSessionYoloState } from '@/store/session-states'
 
 export type GatewayRequester = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
 
@@ -26,7 +26,12 @@ export async function setSessionYolo(
 
   const active = result?.value === '1'
 
-  setYoloActive(active)
+  // The next transcript update projects this runtime back into the composer.
+  // A late reply must not change the chat the user has since switched to.
+  setSessionYoloState(sessionId, active)
+  if ($activeSessionId.get() === sessionId) {
+    setYoloActive(active)
+  }
 
   return active
 }

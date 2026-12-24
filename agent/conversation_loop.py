@@ -22,6 +22,7 @@ from agent.iteration_budget import allows_another_model_call
 from agent.message_metadata import append_message, without_persistence_fields
 from agent.message_sanitization import _repair_tool_call_arguments, _sanitize_surrogates
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, _estimate_tools_tokens_rough
+from agent.native_memory_refresh import current_memory_note, restore_native_memory_baseline
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_builder import RUNTIME_ENVIRONMENT_END, RUNTIME_ENVIRONMENT_HEADING
 from agent.prompt_refresh import rebuild_for_refresh, requested_epoch, stamp_prompt_epoch, stored_prompt_refresh_epoch
@@ -879,6 +880,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
         # Continuing session — reuse the exact system prompt from the
         # previous turn so the Anthropic cache prefix matches.
         agent._cached_system_prompt = stored_prompt
+        restore_native_memory_baseline(agent, stored_prompt, conversation_history)
         # The reused bytes may describe the surface this conversation STARTED on; correct that
         # at the tail of the request instead of rebuilding the prompt in front of it (#104414).
         announced_switch = stage_surface_switch_note(agent, stored_prompt, conversation_history)
@@ -1624,11 +1626,14 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
 def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     """The codex app-server's result for this turn, or None when its failure activated a fallback and the
     generic loop retries the same user turn."""
-    # The codex thread takes no api_content sidecar and keeps every input, so only the spoken-reply
-    # note rides it (the reply must be brief); per-turn pre_llm_call context would pile up there.
+    # Codex keeps its own thread and takes no api_content sidecar. Send the changed memory
+    # with this request only; keep the original ask intact for persistence and undo.
     user_input = s.user_message
-    if isinstance(user_input, str) and s._spoken_reply_note:
-        user_input = f"{user_input}\n\n{s._spoken_reply_note}"
+    note = current_memory_note(agent)
+    if isinstance(user_input, str) and (s._spoken_reply_note or note):
+        user_input = "\n\n".join(part for part in (user_input, s._spoken_reply_note, note) if part)
+    elif isinstance(user_input, list) and note:
+        user_input = [*user_input, {"type": "text", "text": note}]  # image turns keep memory in the sidecar
     codex_result = agent._run_codex_app_server_turn(
         user_message=user_input, original_user_message=s.original_user_message,
         messages=s.messages, effective_task_id=s.effective_task_id,

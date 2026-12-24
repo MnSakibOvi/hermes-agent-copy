@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from utils import atomic_write_text
 from approval.threat_patterns import first_threat_message as _first_threat_message
+from approval.threat_patterns import scan_for_threats
+from tools.context import host_feature_enabled
 
 logger = logging.getLogger("tools.memory_tool")
 
@@ -52,6 +54,40 @@ def _scan_memory_content(content: str) -> Optional[str]:
     """Error string if *content* matches injection/exfil patterns. Strict scope:
     memory enters the system prompt, so a poisoned entry persists across sessions."""
     return _first_threat_message(content, scope="strict")
+
+
+_REFRESH_MARKER = "[Native memory refreshed]"
+
+
+def _refresh_note(blocks: list[str]) -> str:
+    return (
+        f"{_REFRESH_MARKER}\n"
+        "For each file shown, the sanitized state below supersedes that file's "
+        "earlier memory block in this conversation.\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def _sanitize_prompt_entry(entry: str, filename: str, *, warn: bool = True) -> str:
+    """Return the prompt-safe view of one native-memory entry."""
+    findings = (
+        scan_for_threats(entry, scope="strict")
+        if entry and not entry.startswith("[BLOCKED:")
+        else None
+    )
+    if not findings:
+        return entry
+    if warn:
+        logger.warning(
+            "Memory entry from %s blocked before prompt delivery: %s",
+            filename,
+            ", ".join(findings),
+        )
+    return (
+        f"[BLOCKED: {filename} entry contained threat pattern(s): {', '.join(findings)}. "
+        f"Removed from system prompt; use memory(action=remove, target='{_store_target(filename)}') "
+        "to delete the original.]"
+    )
 
 
 # Why the last refusal/failure in this context happened, for the shared metric only (a closed name from
@@ -284,6 +320,9 @@ class MemoryStore:
         self.memory_char_limit, self.user_char_limit = memory_char_limit, user_char_limit
         self.memory_enabled, self.user_profile_enabled = memory_enabled, user_profile_enabled
         self._system_prompt_snapshot: dict[str, str] = {"memory": "", "user": ""}
+        # ``None`` means the current disk view has not reached the restored
+        # conversation yet. Empty string is a real, delivered empty view.
+        self._last_delivered_prompt_view: dict[str, Optional[str]] = {"memory": "", "user": ""}
         self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
 
     # Per-turn counter of failed at-capacity consolidation attempts; reset at each turn boundary by
@@ -317,20 +356,8 @@ class MemoryStore:
         Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
         live lists keep the raw text so the user can see and remove poisoned entries
         (dropping them silently would hide the attack)."""
-        from approval.threat_patterns import scan_for_threats
-        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
-
-        def _sanitize(entry, filename):
-            # Strict scope, same as writes; empty / already-blocked entries pass through.
-            findings = scan_for_threats(entry, scope="strict") if entry and not entry.startswith("[BLOCKED:") else None
-            if not findings:
-                return entry
-            logger.warning("Memory entry from %s blocked at load time: %s", filename, ", ".join(findings))
-            return (f"[BLOCKED: {filename} entry contained threat pattern(s): {', '.join(findings)}. "
-                    f"Removed from system prompt; use memory(action=remove, target='{_store_target(filename)}') "
-                    f"to delete the original.]")
 
         for target in ("memory", "user"):
             path = self._path_for(target)
@@ -347,7 +374,141 @@ class MemoryStore:
                 logger.warning("%s exceeds its char limit on load: %d/%d chars. Entries stay loaded; "
                                "further additions are blocked until it is back under the limit.",
                                path.name, count, limit)
-            self._system_prompt_snapshot[target] = self._render_block(target, [_sanitize(e, path.name) for e in entries])
+            block = self._render_block(
+                target, [_sanitize_prompt_entry(e, path.name) for e in entries]
+            )
+            self._system_prompt_snapshot[target] = block
+            self._last_delivered_prompt_view[target] = block
+
+    def _disk_prompt_block(self, target: str) -> Optional[str]:
+        """The block a prompt built now would carry; None when the file cannot be read."""
+        path = self._path_for(target)
+        raw, read_ok = self._read_raw_checked(path)
+        if not read_ok:
+            return None
+        entries = dict.fromkeys(self._parse_entries(raw))
+        return self._render_block(target, [_sanitize_prompt_entry(e, path.name, warn=False) for e in entries])
+
+    def restore_delivery_baseline(
+        self, system_prompt: str, conversation_history: Any
+    ) -> None:
+        """Align freshness tracking with a restored conversation's actual view.
+
+        A newly constructed store loads today's disk bytes, but a resumed session
+        restores an older frozen system prompt. Replayable freshness sidecars may
+        supersede that prompt, so walk them newest-first and use the latest mention
+        of each native-memory target as the delivery baseline.
+        """
+        if not host_feature_enabled("builtin_memory"):
+            return  # hosted: this profile's files are never the agent's
+        history = conversation_history if isinstance(conversation_history, list) else []
+        for target in ("memory", "user"):
+            if not self.target_enabled(target):
+                continue
+            current = self._disk_prompt_block(target)
+            if current is None:
+                continue  # unreadable is not empty: keep the last delivered view
+            row, text = self._latest_refresh(target, history)
+            delivered = (self._refresh_shows(target, current, text) if row is not None
+                         else self._prompt_shows(target, current, system_prompt))
+            self._last_delivered_prompt_view[target] = current if delivered else None
+
+    def _latest_refresh(self, target: str, history: list) -> tuple[Optional[dict], str]:
+        """The newest user row whose refresh covers ``target``, and that refresh's text; ``(None, "")`` without one.
+        A row can hold several refreshes (``correct_kept_refreshes`` appends): its last one counts."""
+        header, empty = MEMORY_BLOCK_HEADERS[target], f"{self._path_for(target).name} is now empty."
+        for message in reversed(history):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            parts = content if isinstance(content, list) else [{"text": content}]
+            payloads = [p.get("text") for p in parts if isinstance(p, dict)] + [message.get("api_content")]
+            for payload in reversed([p for p in payloads if isinstance(p, str)]):
+                for text in reversed(payload.split(_REFRESH_MARKER)[1:]):
+                    if header in text or empty in text:
+                        return message, text
+        return None, ""
+
+    def _refresh_block(self, target: str, block: str) -> str:
+        filename = self._path_for(target).name
+        return self._bounded_freshness_block(target, filename, block) if block else f"{filename} is now empty."
+
+    def _refresh_shows(self, target: str, block: str, text: str) -> bool:
+        return self._refresh_block(target, block) in text
+
+    @staticmethod
+    def _prompt_shows(target: str, block: str, system_prompt: str) -> bool:
+        return block in system_prompt if block else MEMORY_BLOCK_HEADERS[target] not in system_prompt
+
+    def correct_kept_refreshes(self, system_prompt: str, messages: list) -> bool:
+        """After compaction rebuilt the prompt, stop an older refresh it kept from overriding that prompt: append
+        the prompt's own view to the row holding the refresh. Reads no files. Returns whether the prompt carries
+        the loaded view of every enabled file (a retained older prompt does not, and nothing is changed for it)."""
+        if not host_feature_enabled("builtin_memory"):
+            return False
+        targets = [t for t in ("memory", "user") if self.target_enabled(t)]
+        if not all(self._prompt_shows(t, self._system_prompt_snapshot[t], system_prompt) for t in targets):
+            return False
+        stale: dict[int, tuple[dict, list[str]]] = {}
+        for target in targets:
+            block = self._system_prompt_snapshot[target]
+            row, text = self._latest_refresh(target, messages)
+            if row is not None and not self._refresh_shows(target, block, text):
+                stale.setdefault(id(row), (row, []))[1].append(self._refresh_block(target, block))
+        for row, blocks in stale.values():
+            note = _refresh_note(blocks)
+            if isinstance(row.get("api_content"), str):  # bare text was typed by the user, not sent by us
+                row["api_content"] += "\n\n" + note
+        return True
+
+    def consume_freshness_context(self) -> str:
+        """Return changed native memory as one-shot current-turn context.
+
+        The load-time system-prompt snapshot remains untouched so the provider's
+        cached prefix stays byte-stable.  Disk changes instead ride the next genuine
+        user message, whose ``api_content`` sidecar is persisted for later replay.
+        """
+        if not host_feature_enabled("builtin_memory"):
+            return ""  # hosted: this profile's files are never the agent's
+        changed_blocks = []
+        for target in ("memory", "user"):
+            if not self.target_enabled(target):
+                continue
+            path = self._path_for(target)
+            raw, read_ok = self._read_raw_checked(path)
+            if not read_ok:
+                logger.warning(
+                    "Could not refresh %s for the current turn; keeping the last delivered view.",
+                    path.name,
+                )
+                continue
+            entries = list(dict.fromkeys(self._parse_entries(raw)))
+            sanitized_entries = [
+                _sanitize_prompt_entry(e, path.name, warn=False) for e in entries
+            ]
+            block = self._render_block(target, sanitized_entries)
+            if block == self._last_delivered_prompt_view[target]:
+                continue
+            # Log blocked content only when a changed view is actually delivered;
+            # unchanged poisoned files otherwise produced a warning every turn.
+            for entry in entries:
+                _sanitize_prompt_entry(entry, path.name)
+            self._last_delivered_prompt_view[target] = block
+            changed_blocks.append(self._refresh_block(target, block))
+
+        if not changed_blocks:
+            return ""
+        return _refresh_note(changed_blocks)
+
+    def _bounded_freshness_block(self, target: str, filename: str, block: str) -> str:
+        """Bound an externally oversized file before it enters turn context."""
+        max_chars = self._char_limit(target) + 256
+        if len(block) <= max_chars:
+            return block
+        return (
+            block[:max_chars].rstrip()
+            + f"\n[TRUNCATED: {filename} exceeds its configured character limit.]"
+        )
 
     @staticmethod
     @contextmanager
@@ -466,7 +627,6 @@ class MemoryStore:
         success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``).
         *dropped* is filled by the closure with entries a remove named in FULL: once every oversized
         entry is among them, the same write may add text."""
-        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
         path = self._path_for(target)

@@ -52,13 +52,28 @@ const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 // The loopback redirect path (the redirect_uri is 127.0.0.1:<port>/callback).
 const CALLBACK_PATH = '/callback'
 
-// The loopback listener closes after one response, so fonts must be inline.
-declare const __HERMES_CALLBACK_FONTS__: string
-const callbackFonts = typeof __HERMES_CALLBACK_FONTS__ === 'undefined' ? '' : __HERMES_CALLBACK_FONTS__
+// The loopback listener closes after one response, so fonts are loaded from a
+// lazy chunk when an OAuth login starts instead of bloating main-process boot.
+let cachedCallbackFonts: string | null = null
+
+async function loadCallbackFonts(): Promise<string> {
+  if (cachedCallbackFonts !== null) {
+    return cachedCallbackFonts
+  }
+
+  try {
+    const mod = await import('./callback-fonts')
+    cachedCallbackFonts = typeof mod.callbackFonts === 'string' ? mod.callbackFonts : ''
+  } catch {
+    cachedCallbackFonts = ''
+  }
+
+  return cachedCallbackFonts
+}
 
 // The minimal page the browser lands on after the redirect. No tokens, no
 // secrets — just a close affordance.
-const closePage = (heading: string) =>
+const closePage = (heading: string, callbackFonts = '') =>
   `<!doctype html>
 <html lang="en">
 <head>
@@ -140,6 +155,9 @@ export async function runLoopbackAuthorization<T>(
 
   const { verifier, challenge } = generatePkcePair()
   const state = generateState()
+  // Warm the lazy callback-fonts chunk without delaying loopback bind, openBrowser,
+  // or callback settlement (if it is not ready yet, serve the unstyled close page).
+  void loadCallbackFonts()
 
   return new Promise<T>((resolve, reject) => {
     let settled = false
@@ -186,18 +204,19 @@ export async function runLoopbackAuthorization<T>(
       // redirect carrying our state but neither a code nor an error is not a
       // success. We never surface tokens to the browser, only to the app.
       let code: string
+      const fonts = cachedCallbackFonts ?? ''
 
       try {
         ;({ code } = parseLoopbackCallback(url, state))
       } catch (err) {
         const cancelled = parsed.searchParams.get('error') === 'access_denied'
-        reply(res, 200, closePage(cancelled ? 'Sign-in cancelled' : 'Sign-in did not complete'))
+        reply(res, 200, closePage(cancelled ? 'Sign-in cancelled' : 'Sign-in did not complete', fonts))
         fail(err instanceof Error ? err : new Error(String(err)))
 
         return
       }
 
-      reply(res, 200, closePage('Signed in to Hermes'))
+      reply(res, 200, closePage('Signed in to Hermes', fonts))
       finishWith(() => flow.redeem({ code, verifier, redirectUri }))
     })
 

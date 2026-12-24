@@ -81,5 +81,13 @@ if (args) {
     process.once(signal, () => child.kill(signal))
   }
 } else {
+  // Load after the sandbox-probe and Wayland-relaunch exits so neither pulls in
+  // product-identity.cjs before the real process imports ./main.
+  try {
+    const { enableMainCompileCache } = await import('./compile-cache')
+    enableMainCompileCache(app)
+  } catch {
+    // Compile cache is optional; proceed with loading main.
+  }
   await import('./main')
 }

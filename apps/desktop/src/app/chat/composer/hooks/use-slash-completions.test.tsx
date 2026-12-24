@@ -187,4 +187,75 @@ describe('useSlashCompletions', () => {
     expect(groupOf('/compress')).toBe('Commands')
     expect(groupOf('/docx')).toBe('Skills')
   })
+
+  it('isolates commands.catalog per session when a warm chat moves folders or another chat fails in flight', async () => {
+    const { setSessions } = await import('@/store/session')
+    const { $sessionStates } = await import('@/store/session-states')
+    const movedCatalog = { categories: [], pairs: [['/moved-skill', 'Moved skill']] }
+    const repoACatalog = { categories: [], pairs: [['/repo-a-skill', 'Repo A skill']] }
+
+    // Warm chat A still carries /repo/a in $sessionStates while its sidebar row already moved to /repo/b.
+    $sessionStates.set({
+      's-a': { cwd: '/repo/a' } as never,
+      's-b': { cwd: '/repo/a' } as never,
+      's-fail': { cwd: '/repo/c' } as never,
+      's-ok': { cwd: '/repo/c' } as never
+    })
+    setSessions([
+      { id: 's-a', cwd: '/repo/b' } as never,
+      { id: 's-b', cwd: '/repo/a' } as never
+    ])
+
+    let rejectFail!: (error: Error) => void
+    const request = vi.fn((_method: string, params: { session_id?: string }) => {
+      if (params.session_id === 's-a') {
+        return Promise.resolve(movedCatalog)
+      }
+      if (params.session_id === 's-b') {
+        return Promise.resolve(repoACatalog)
+      }
+      if (params.session_id === 's-fail') {
+        return new Promise((_resolve, reject) => {
+          rejectFail = reject
+        })
+      }
+
+      return Promise.resolve(repoACatalog)
+    })
+    const gateway = { request } as unknown as HermesGateway
+
+    try {
+      const mount = (sessionId: string) => {
+        const api: { search?: (q: string) => readonly Unstable_TriggerItem[] } = {}
+        function Probe() {
+          api.search = useSlashCompletions({ gateway, sessionId }).adapter?.search
+
+          return null
+        }
+        render(<Probe />)
+
+        return api as { search: (q: string) => readonly Unstable_TriggerItem[] }
+      }
+
+      const apiA = mount('s-a')
+      expect(commandsOf(await completions(apiA, ''))).toContain('/moved-skill')
+
+      // Chat B in /repo/a must fetch its own catalog instead of reading A's moved catalog.
+      const apiB = mount('s-b')
+      expect(commandsOf(await completions(apiB, ''))).toContain('/repo-a-skill')
+      expect(request.mock.calls.filter(([, p]) => p.session_id === 's-b').length).toBeGreaterThanOrEqual(1)
+
+      // Chat s-ok in /repo/c must not inherit an in-flight rejection from s-fail.
+      mount('s-fail')
+      await act(async () => {
+        await Promise.resolve()
+      })
+      const apiOk = mount('s-ok')
+      rejectFail(new Error('session closed'))
+      expect(commandsOf(await completions(apiOk, ''))).toContain('/repo-a-skill')
+    } finally {
+      $sessionStates.set({})
+      setSessions([])
+    }
+  })
 })

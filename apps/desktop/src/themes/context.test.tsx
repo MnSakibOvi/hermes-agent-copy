@@ -489,4 +489,66 @@ describe('ThemeProvider boot-failure palette', () => {
     expect(window.localStorage.getItem('hermes-boot-palette')).toBeNull()
     expect(window.localStorage.getItem('hermes-boot-background')).not.toBeNull()
   })
+
+  it('skips re-applying CSS and rewriting hermes-boot-* on unrelated registryVersion bumps', async () => {
+    const { $registryVersion } = await import('@/contrib/registry')
+    const setItem = vi.spyOn(window.localStorage, 'setItem')
+    const setProperty = vi.spyOn(window.document.documentElement.style, 'setProperty')
+    render(
+      <ThemeProvider>
+        <ThemeProbe onReady={() => undefined} />
+      </ThemeProvider>
+    )
+    const bootWritesBefore = setItem.mock.calls.filter(([k]) => String(k).startsWith('hermes-boot-')).length
+    expect(bootWritesBefore).toBeGreaterThanOrEqual(2)
+    const propsBefore = setProperty.mock.calls.length
+
+    for (let i = 0; i < 20; i += 1) {
+      act(() => $registryVersion.set($registryVersion.get() + 1))
+    }
+
+    const bootWritesAfter = setItem.mock.calls.filter(([k]) => String(k).startsWith('hermes-boot-')).length
+    expect(bootWritesAfter).toBe(bootWritesBefore)
+    expect(setProperty.mock.calls.length).toBe(propsBefore)
+    setItem.mockRestore()
+    setProperty.mockRestore()
+  })
+
+  it('invalidates availableThemes when an inactive backend skin changes palette colors with the same metadata', async () => {
+    const { $registryVersion } = await import('@/contrib/registry')
+    const snapshots: ReturnType<typeof useTheme>['availableThemes'][] = []
+    let latest: ReturnType<typeof useTheme>
+
+    render(
+      <ThemeProvider>
+        <ThemeProbe
+          onReady={value => {
+            latest = value
+            snapshots.push(value.availableThemes)
+          }}
+        />
+      </ThemeProvider>
+    )
+
+    act(() => {
+      latest!.setTheme('nous')
+      ingestBackendSkin({ name: 'inactive-skin', colors: { background: '#001100' } }, { apply: false })
+    })
+    expect(latest!.themeName).toBe('nous')
+    const before = latest!.availableThemes
+
+    // Unrelated registry bump keeps the exact same availableThemes reference.
+    act(() => {
+      $registryVersion.set($registryVersion.get() + 1)
+    })
+    expect(latest!.availableThemes).toBe(before)
+
+    // Same-name/same-metadata palette update must invalidate availableThemes so pickers/previews repaint.
+    act(() => {
+      ingestBackendSkin({ name: 'inactive-skin', colors: { background: '#003300' } }, { apply: false })
+    })
+    expect(latest!.availableThemes).not.toBe(before)
+    expect(latest!.themeName).toBe('nous')
+    expect(snapshots.length).toBeGreaterThanOrEqual(2)
+  })
 })

@@ -3,16 +3,29 @@
 import type { Unstable_DirectiveSegment } from '@assistant-ui/core'
 import type { TextMessagePartComponent, TextMessagePartProps } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import type { FC } from 'react'
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import type { CSSProperties, FC } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import { MediaPlaybackAttachment, OpenMediaFailedNote, useOpenMediaFile } from '@/components/chat/media-attachment'
 import { ZoomableImage } from '@/components/chat/zoomable-image'
-import { isReadFileErrorResult } from '@/lib/desktop-fs'
+import { useSeenOnce } from '@/hooks/use-seen-once'
 import { extractEmbeddedImages } from '@/lib/embedded-images'
 import { downscaleDataUrlForPreview, FALLBACK_PLACEHOLDER } from '@/lib/image-resize'
-import { deferNetworkPreview, gatewayMediaDataUrl, isBlockedRemoteFileMediaPath, isRemoteGateway, mediaKind, mediaName } from '@/lib/media'
+import {
+  defersAutomaticMediaPreview,
+  getMediaImageDimensions,
+  isBlockedRemoteFileMediaPath,
+  type MediaImageDimensions,
+  mediaImageKey,
+  mediaKind,
+  mediaName,
+  rememberMediaImageDimensions,
+  resolveMediaDisplaySrc
+} from '@/lib/media'
+import { cn } from '@/lib/utils'
+import { $connection } from '@/store/session'
 
 import { DirectiveChip, hermesDirectiveFormatter, SessionRefChip, SlashChip } from './directive-text'
 import { unwrapReferenceValue } from './reference-kinds'
@@ -163,39 +176,172 @@ export const DirectiveText: TextMessagePartComponent = ({ text }: TextMessagePar
   <DirectiveContent text={text ?? ''} />
 )
 
+/** Prefetch attached images slightly before they scroll into the transcript pane. */
+const DIRECTIVE_IMAGE_ROOT_MARGIN = '600px 0px'
+const THREAD_VIEWPORT_SELECTOR = '[data-slot="aui_thread-viewport"]'
+/** Matches `max-h-48` (12rem) and `MarkdownImageContent`'s cold 4:3 frame. */
+const DIRECTIVE_IMAGE_MAX_HEIGHT_PX = 192
+const DIRECTIVE_IMAGE_COLD_RATIO = 4 / 3
+
+function directiveImageFrameStyle(dimensions?: MediaImageDimensions): CSSProperties {
+  const ratio = dimensions ? dimensions.width / dimensions.height : DIRECTIVE_IMAGE_COLD_RATIO
+  const scaledWidth = Math.round(DIRECTIVE_IMAGE_MAX_HEIGHT_PX * ratio)
+  const targetWidth = dimensions ? Math.min(dimensions.width, scaledWidth) : scaledWidth
+
+  return {
+    aspectRatio: ratio,
+    maxHeight: DIRECTIVE_IMAGE_MAX_HEIGHT_PX,
+    maxWidth: '100%',
+    width: `${targetWidth}px`
+  }
+}
+
+function createDirectiveImageState(params: {
+  geometryKey: string
+  id: string
+  isUrl: boolean
+  stateKey: string
+}) {
+  return {
+    failed: false,
+    // Latch the reserved frame for this key's mounted lifetime so loading and
+    // decoding an image above the viewport never shifts layout vertically.
+    frameStyle: params.isUrl
+      ? undefined
+      : directiveImageFrameStyle(params.geometryKey ? getMediaImageDimensions(params.geometryKey) : undefined),
+    key: params.stateKey,
+    // `src` is the bounded thumbnail painted inline; `zoomSrc` is the full-
+    // resolution source the lightbox and download use (#93204).
+    src: params.isUrl ? params.id : (null as null | string),
+    zoomSrc: params.isUrl ? params.id : (null as null | string)
+  }
+}
+
+function DirectiveImageFigure({
+  frameStyle,
+  geometryKey,
+  label,
+  src,
+  zoomSrc
+}: {
+  frameStyle: ReturnType<typeof directiveImageFrameStyle> | undefined
+  geometryKey: string
+  label: string
+  src: string
+  zoomSrc: null | string
+}) {
+  const image = (
+    <ZoomableImage
+      alt={label}
+      buttonClassName={frameStyle ? 'flex h-full w-full items-center' : undefined}
+      className={
+        frameStyle
+          ? 'max-h-full max-w-full rounded-lg border border-(--ui-stroke-tertiary) object-contain'
+          : 'max-h-48 max-w-full rounded-lg border border-(--ui-stroke-tertiary) object-contain'
+      }
+      containerClassName={frameStyle ? 'h-full' : undefined}
+      decoding="async"
+      draggable={false}
+      onLoad={
+        geometryKey
+          ? event =>
+              rememberMediaImageDimensions(geometryKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)
+          : undefined
+      }
+      slot="aui_directive-image"
+      src={src}
+      zoomSrc={zoomSrc ?? undefined}
+    />
+  )
+
+  return frameStyle ? (
+    <span className="inline-flex max-w-full items-center align-top" style={frameStyle}>
+      {image}
+    </span>
+  ) : (
+    image
+  )
+}
+
+function resolveDirectiveImageOwner(
+  rawConnectionId: null | string | undefined,
+  rawProfile: null | string | undefined,
+  profileOnly: boolean
+) {
+  const connectionId = profileOnly ? undefined : rawConnectionId?.trim() || undefined
+  const profile = rawProfile?.trim() || undefined
+
+  if (!connectionId && !profile) {
+    return undefined
+  }
+
+  return {
+    ...(connectionId ? { connectionId } : {}),
+    ...(profile ? { profile } : {})
+  }
+}
+
 /** Image refs render as a thumbnail rather than a chip — matches how persisted
  * messages render after the backend embeds the data URL, so the UX is stable
  * across initial send and refresh. */
 const DirectiveImage: FC<{ id: string; label: string }> = ({ id: refId, label }) => {
   const id = useSessionFilePath(refId)
-  const deferRead = !isRemoteGateway() && deferNetworkPreview(id)
+  const scope = useComposerScope()
+  const { connectionId: scopeConnectionId, profile: scopeProfile, profileOnly: rawProfileOnly } = scope
+  const connection = useStore($connection)
+  const profileOnly = Boolean(rawProfileOnly)
+  const owner = useMemo(
+    () => resolveDirectiveImageOwner(scopeConnectionId, scopeProfile, profileOnly),
+    [profileOnly, scopeConnectionId, scopeProfile]
+  )
+  const deferRead = defersAutomaticMediaPreview(id, owner)
   // `blob:` joins the direct-URL set: the object URL is already renderer-local
   // (the whole point of the OS-drop preview path), so painting it is free of
   // the IPC read the path branch would issue.
   const isUrl = /^(?:https?|data|blob):/i.test(id)
-  // `src` is the bounded thumbnail painted inline; `zoomSrc` is the full-
-  // resolution source the lightbox and download use. Keeping inline bounded is
-  // what lets the in-flight bubble render an `@image:<path>` ref without the
-  // multi-image paint freeze the 512px cap exists to prevent (#93204).
-  const [src, setSrc] = useState<string | null>(isUrl ? id : null)
-  const [zoomSrc, setZoomSrc] = useState<string | null>(isUrl ? id : null)
-  const [failed, setFailed] = useState(false)
+  const geometryOwner = useMemo(
+    () => (profileOnly && scopeConnectionId ? { ...owner, connectionId: scopeConnectionId } : owner),
+    [owner, profileOnly, scopeConnectionId]
+  )
+  const geometryKey = useMemo(
+    () => (isUrl || !id ? '' : mediaImageKey(id, connection, geometryOwner)),
+    [connection, geometryOwner, id, isUrl]
+  )
+  const stateKey = isUrl
+    ? id
+    : JSON.stringify([
+        id,
+        deferRead,
+        owner?.connectionId ?? (owner ? '' : (connection?.connectionId ?? '')),
+        owner?.profile ?? (owner ? '' : (connection?.profile ?? '')),
+        profileOnly ? (scopeConnectionId ?? connection?.connectionId ?? '') : ''
+      ])
+  const placeholderRef = useRef<HTMLSpanElement>(null)
+
+  const buildInitialState = () => createDirectiveImageState({ geometryKey, id, isUrl, stateKey })
+
+  const [state, setState] = useState(buildInitialState)
+
+  if (state.key !== stateKey) {
+    setState(buildInitialState())
+  }
+
+  const { failed, frameStyle, src, zoomSrc } = state
+  const needsLoad = !isUrl && Boolean(id) && !deferRead && !src && !failed
+  const seen = useSeenOnce(placeholderRef, needsLoad, {
+    rootMargin: DIRECTIVE_IMAGE_ROOT_MARGIN,
+    rootSelector: THREAD_VIEWPORT_SELECTOR
+  })
 
   useEffect(() => {
-    if (isUrl || !id || deferRead) {
+    if (!needsLoad || !seen) {
       return
     }
 
     let alive = true
+    const load = window.hermesDesktop ? resolveMediaDisplaySrc(id, owner) : Promise.resolve('')
 
-    // Remote gateway: the image lives on the gateway's disk, not ours — fetch
-    // it over the authenticated API. Local: read it straight off this disk.
-    const load =
-      window.hermesDesktop && isRemoteGateway()
-        ? gatewayMediaDataUrl(id)
-        : window.hermesDesktop?.readFileDataUrl(id, 'automatic')
-
-    void Promise.resolve(load)
+    void load
       .then(async url => {
         if (!alive) {
           return
@@ -203,30 +349,31 @@ const DirectiveImage: FC<{ id: string; label: string }> = ({ id: refId, label })
 
         // An unreadable file (moved, pruned, out of reach) falls back to the
         // chip rather than leaving the placeholder pulsing forever.
-        if (isReadFileErrorResult(url) || !url) {
-          setFailed(true)
+        if (!url) {
+          setState(current => (current.key === stateKey ? { ...current, failed: true } : current))
 
           return
         }
 
-        // Full resolution powers the click-to-zoom lightbox and Save; the inline
-        // <img> gets a bounded thumbnail so a turn full of screenshots does not
-        // hand Chromium multi-MB paint sources.
-        setZoomSrc(url)
         const thumbnail = await downscaleDataUrlForPreview(url)
 
         if (!alive) {
           return
         }
 
-        setSrc(thumbnail && thumbnail !== FALLBACK_PLACEHOLDER ? thumbnail : url)
+        const inlineSrc = thumbnail && thumbnail !== FALLBACK_PLACEHOLDER ? thumbnail : url
+        setState(current => (current.key === stateKey ? { ...current, src: inlineSrc, zoomSrc: url } : current))
       })
-      .catch(() => alive && setFailed(true))
+      .catch(() => {
+        if (alive) {
+          setState(current => (current.key === stateKey ? { ...current, failed: true } : current))
+        }
+      })
 
     return () => {
       alive = false
     }
-  }, [deferRead, id, isUrl])
+  }, [id, needsLoad, owner, seen, stateKey])
 
   if (failed || deferRead) {
     // The thumbnail's stand-in: an image ref's path is usually a gateway cache path, so name the file.
@@ -237,19 +384,18 @@ const DirectiveImage: FC<{ id: string; label: string }> = ({ id: refId, label })
     return (
       <span
         aria-hidden
-        className="inline-block size-12 shrink-0 animate-pulse rounded-md bg-[color-mix(in_srgb,currentColor_8%,transparent)]"
+        className={cn(
+          'inline-block shrink-0 rounded-lg bg-[color-mix(in_srgb,currentColor_8%,transparent)] align-top',
+          seen && 'animate-pulse'
+        )}
+        data-slot="aui_directive-image-placeholder"
+        ref={placeholderRef}
+        style={frameStyle}
       />
     )
   }
 
   return (
-    <ZoomableImage
-      alt={label}
-      className="max-h-48 max-w-full rounded-lg border border-(--ui-stroke-tertiary) object-contain"
-      draggable={false}
-      slot="aui_directive-image"
-      src={src}
-      zoomSrc={zoomSrc ?? undefined}
-    />
+    <DirectiveImageFigure frameStyle={frameStyle} geometryKey={geometryKey} label={label} src={src} zoomSrc={zoomSrc} />
   )
 }

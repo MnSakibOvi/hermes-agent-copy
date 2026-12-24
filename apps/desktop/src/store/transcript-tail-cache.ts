@@ -52,7 +52,8 @@ export type TranscriptTailScope =
 
 interface CacheEntry {
   messages: ChatMessage[]
-  savedAt: number
+  /** Optional for backwards compatibility when reading tails written by earlier builds. */
+  savedAt?: number
 }
 
 let legacyPurged = false
@@ -149,7 +150,13 @@ function writeIndex(store: Storage, ids: string[]): void {
 }
 
 function touchIndex(store: Storage, suffix: string): void {
-  const ids = readIndex(store).filter(id => id !== suffix)
+  const existing = readIndex(store)
+
+  if (existing.length <= MAX_ENTRIES && existing[existing.length - 1] === suffix) {
+    return
+  }
+
+  const ids = existing.filter(id => id !== suffix)
   ids.push(suffix)
 
   while (ids.length > MAX_ENTRIES) {
@@ -169,11 +176,11 @@ function touchIndex(store: Storage, suffix: string): void {
 
 /** Keep fitting tails on the single-serialization path; search only oversized
  *  tails so retaining more history doesn't multiply normal save work. */
-function serializeLargestTail(messages: ChatMessage[], savedAt: number): string | null {
+function serializeLargestTail(messages: ChatMessage[]): string | null {
   const bounded = messages.slice(-TAIL_MESSAGES)
 
   try {
-    const full = JSON.stringify({ messages: bounded, savedAt } satisfies CacheEntry)
+    const full = JSON.stringify({ messages: bounded } satisfies CacheEntry)
 
     if (full.length <= MAX_ENTRY_LENGTH) {
       return full
@@ -185,7 +192,7 @@ function serializeLargestTail(messages: ChatMessage[], savedAt: number): string 
 
     while (low <= high) {
       const count = Math.floor((low + high) / 2)
-      const serialized = JSON.stringify({ messages: bounded.slice(-count), savedAt } satisfies CacheEntry)
+      const serialized = JSON.stringify({ messages: bounded.slice(-count) } satisfies CacheEntry)
 
       if (serialized.length <= MAX_ENTRY_LENGTH) {
         best = serialized
@@ -216,22 +223,35 @@ export function saveTranscriptTail(
     return
   }
 
-  const serialized = serializeLargestTail(messages, Date.now())
+  const serialized = serializeLargestTail(messages)
 
   if (!serialized) {
     return
   }
 
   const suffix = entrySuffix(id, scope)
+  const key = PREFIX + suffix
+
+  // Skip rewriting an identical tail (e.g. duplicate save on cold resume or a
+  // 304 warm reopen); still bump LRU recency when it is no longer newest.
+  try {
+    if (store.getItem(key) === serialized) {
+      touchIndex(store, suffix)
+
+      return
+    }
+  } catch {
+    // Fall through to setItem.
+  }
 
   try {
-    store.setItem(PREFIX + suffix, serialized)
+    store.setItem(key, serialized)
     touchIndex(store, suffix)
   } catch {
     // Quota exceeded — evict everything and retry once (small cache >> stale cache).
     try {
       clearTranscriptTails()
-      store.setItem(PREFIX + suffix, serialized)
+      store.setItem(key, serialized)
       touchIndex(store, suffix)
     } catch {
       // Storage genuinely unavailable; instant paint just won't happen.

@@ -565,6 +565,7 @@ export interface SessionLiveInfo {
   version?: string
   release_date?: string
   update_behind?: unknown | null
+  update_source?: string | null
   update_command?: string
   usage?: Usage | null
   profile_name?: string | null
@@ -3903,6 +3904,7 @@ export interface SessionCwdSetResult {
   version?: string
   release_date?: string
   update_behind?: unknown | null
+  update_source?: string | null
   update_command?: string
   usage?: Usage | null
   profile_name?: string | null
@@ -5366,6 +5368,7 @@ export interface CanonicalSessionInfo {
   version?: string | null
   release_date?: string | null
   update_behind?: unknown | null
+  update_source?: string | null
   update_command?: string | null
   branch?: string | null
   project?: ProjectRef | null
@@ -5834,6 +5837,7 @@ export interface CanonicalSnapshotInfo {
   version?: string | null
   release_date?: string | null
   update_behind?: unknown | null
+  update_source?: string | null
   update_command?: string | null
   branch?: string | null
   project?: ProjectRef | null

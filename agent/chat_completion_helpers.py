@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_default_stale_timeout, get_provider_request_timeout, get_provider_stale_timeout, get_stream_read_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
+from agent import run_budget
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
@@ -35,7 +36,10 @@ from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
-from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
+from agent.chat_completion_stream_monitor import (
+    ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded,
+    _local_stream_stale_timeout_default, _stream_env_stale_base,
+)
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.reasoning_effort import clamp_config_to_levels
@@ -611,33 +615,6 @@ def _check_stale_giveup(agent) -> None:
         )
 
 
-def _stream_env_stale_base(provider: str = "") -> tuple[float, bool]:
-    """(HERMES_STREAM_STALE_TIMEOUT, else *provider*'s declared default or 180s, explicit) — like
-    ``AIAgent._resolved_api_call_stale_timeout_base``; an explicit env value is the
-    user's deadline, so it is never capped to the run budget."""
-    return env_float("HERMES_STREAM_STALE_TIMEOUT", get_provider_default_stale_timeout(provider) or 180.0), "HERMES_STREAM_STALE_TIMEOUT" in os.environ
-
-
-def _stream_stale_timeout_is_explicit(agent) -> bool:
-    """A per-provider ``stale_timeout_seconds`` or HERMES_STREAM_STALE_TIMEOUT is set, whatever its value."""
-    return get_provider_stale_timeout(agent.provider, agent.model) is not None or _stream_env_stale_base()[1]
-
-
-def _local_stream_stale_timeout_default() -> float:
-    """Local-provider stale ceiling: ``agent.local_stream_stale_timeout`` (900s) or
-    HERMES_LOCAL_STREAM_STALE_TIMEOUT. Shared by the stream stale detector and the
-    Responses first-event watchdog so both give a local server the same prefill grace."""
-    local_default = 900.0
-    with contextlib.suppress(Exception):
-        from hermes_cli.config import load_config_readonly
-        cfg = load_config_readonly()  # read-only consumer — no deepcopy
-        agent_cfg = cfg.get("agent") if isinstance(cfg, dict) else None
-        value = agent_cfg.get("local_stream_stale_timeout") if isinstance(agent_cfg, dict) else None
-        if isinstance(value, (int, float)):
-            local_default = float(value)
-    return env_float("HERMES_LOCAL_STREAM_STALE_TIMEOUT", local_default)
-
-
 def _scale_stale_timeout_for_context(base: float, est_tokens: int) -> float:
     """Large contexts: slow models think for minutes before the first token;
     scale the threshold or the detector kills healthy streams."""
@@ -667,29 +644,15 @@ def _derive_stream_stale_timeout(agent, api_kwargs: dict) -> float:
     return _cloud_stale_timeout_for(agent, api_kwargs)
 
 
-def cap_to_run_budget(agent, timeout: float) -> float:
-    """Cap an IMPLICIT stale timeout at half the remaining --run-budget (>= 60s), so one hung
-    call can't outlive the run and the wrap-up notice stays reachable (#97968). Shared by the
-    streaming and non-streaming resolvers; callers skip it for explicit user settings."""
-    run_budget = getattr(agent, "run_budget_seconds", None)
-    started = getattr(agent, "_run_budget_started_at", None)
-    if not run_budget or not started:
-        return timeout
-    remaining = float(run_budget) - (time.time() - float(started))
-    return min(timeout, max(60.0, remaining * 0.5))
-
-
 def _cloud_stale_timeout_for(agent, api_kwargs: dict) -> float:
-    """An explicit ``providers.<id>.stale_timeout_seconds`` is the operator's deadline and
-    wins over every implicit floor — the context-size tier as well as the reasoning-model
-    floor — so it can SHORTEN patience for a hung stream (#115024). Only the 180s default
-    is scaled and floored."""
+    """Resolve stale patience from the explicit setting or scaled default, then bound it by
+    the outer run deadline when one is active."""
     explicit = get_provider_stale_timeout(agent.provider, agent.model)
     if explicit is not None:
-        return explicit
-    base, explicit_env = _stream_env_stale_base(agent.provider)
-    timeout = _cloud_stale_timeout(base, api_kwargs)
-    return timeout if explicit_env else cap_to_run_budget(agent, timeout)
+        timeout = explicit
+    else:
+        timeout = _cloud_stale_timeout(_stream_env_stale_base(agent.provider), api_kwargs)
+    return run_budget.cap_to_run_budget(agent, timeout)
 
 
 def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
@@ -763,6 +726,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
     manage their own clients. Interrupt/abort/close semantics stay in callers.
     """
     hooks = _NONSTREAM_DISPATCH_HOOKS.get()
+    run_budget.require_remaining_time(agent)
     if check_retired is not None:
         check_retired()
     if hooks is not None:
@@ -771,6 +735,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
     def _commit_send() -> None:
         if check_retired is not None:
             check_retired()
+        run_budget.require_remaining_time(agent)
         if hooks is not None:
             hooks[0](True)
 
@@ -2464,6 +2429,9 @@ class _BedrockStream:
         # so on_event stamps every event and the poll loop trips a watchdog on a long gap.
         self.started_at = time.time()
         self.last_event = self.started_at
+        self._run_budget_expired = False
+        self._provider_event_stream = None
+        self._provider_event_stream_lock = threading.Lock()
         # Read (not popped): the worker's own pop inside _open_stream must
         # still resolve the same region.
         self.region = api_kwargs.get("__bedrock_region__", "us-east-1")
@@ -2507,12 +2475,16 @@ class _BedrockStream:
         stream = None
         try:
             from agent import relay_llm
-            from agent.bedrock_adapter import stream_converse_with_callbacks
+            from agent.bedrock_adapter import (
+                expire_stream_for_run_budget, register_provider_event_stream, stream_converse_with_callbacks,
+            )
+            from agent.run_budget import run_budget_expired
             intercepted_events = []
             writer_token = {"value": None}
 
             def _stream_created(_stream: Any) -> None:
                 writer_token["value"] = claim_stream_writer(agent)
+                register_provider_event_stream(self, _stream)
 
             def _accept_event(_event: Any) -> bool:
                 token = writer_token["value"]
@@ -2521,6 +2493,14 @@ class _BedrockStream:
             def _stamp_event() -> None:
                 self.last_event = time.time()
                 api_timing_mark(agent, "first_chunk")
+
+            def _interrupt_or_budget_expired() -> bool:
+                if agent._interrupt_requested:
+                    return True
+                if run_budget_expired(agent):
+                    expire_stream_for_run_budget(self)
+                    return True
+                return False
 
             try:
                 from agent.plugin_stream_hooks import has_reasoning_stream_observer_hooks
@@ -2542,16 +2522,20 @@ class _BedrockStream:
                     on_text_delta=self._after_first(agent._fire_stream_delta) if agent._has_stream_consumers() else None,
                     on_tool_start=self._after_first(agent._fire_tool_gen_started),
                     on_reasoning_delta=self._after_first(agent._fire_reasoning_delta) if wants_reasoning else None,
-                    on_interrupt_check=lambda: agent._interrupt_requested, on_event=_stamp_event)
+                    on_interrupt_check=_interrupt_or_budget_expired, on_event=_stamp_event)
             except EmptyStreamError:
                 # IAM-denied fallback: no stream events, but converse() already completed.
                 if stream.final_response is None:
                     raise
                 streamed_response = None
+            if self._run_budget_expired or run_budget_expired(agent):
+                expire_stream_for_run_budget(self)
+                return
             self.result["response"] = stream.final_response or streamed_response
             note_refusal(agent, response=self.result["response"])  # Converse guardrail / content filter
         except Exception as e:
-            self.result["error"] = e
+            if not self._run_budget_expired:
+                self.result["error"] = e
         finally:
             if stream is not None:
                 stream.close()
@@ -2566,45 +2550,30 @@ class _BedrockStream:
             _join_worker_for_relay_teardown(worker, label="Bedrock streaming")
         raise InterruptedError(message)
 
-    def _on_stale(self, stale_elapsed: float) -> None:
-        """No event past the stale timeout = wedged stream (the worker would
-        block in the event loop forever)."""
-        agent = self.agent
-        logger.warning("Bedrock stream stale for %.0fs (threshold %.0fs) — no events "
-            "received. region=%s model=%s. Aborting call.", stale_elapsed, self.stale_timeout, self.region,
-            self._model())
-        agent._buffer_diagnostic_status(f"⚠️ No events from Bedrock for {int(stale_elapsed)}s (model: {self._model()}). Aborting...")
-        _bump_stale_streak(agent)
-        # Evict the region's cached client so the NEXT call gets a fresh pool.
-        # This does NOT abort the in-flight botocore EventStream (no external
-        # cancellation exists); the daemon worker keeps reading until its
-        # socket errors, so THIS call ends via the TimeoutError below.
-        try:
-            from agent.bedrock_adapter import invalidate_runtime_client
-            invalidate_runtime_client(self.region)
-        except Exception as _inval_exc:
-            logger.debug("bedrock: stale client eviction failed: %s", _inval_exc)
-        self.last_event = time.time()
-        # Raises RuntimeError past HERMES_STREAM_STALE_GIVEUP; otherwise end
-        # THIS call with a TimeoutError and let the streak carry forward.
-        _check_stale_giveup(agent)
-        self.result["error"] = TimeoutError(
-            f"Bedrock stream produced no events for {int(stale_elapsed)}s (threshold {int(self.stale_timeout)}s) "
-            f"— aborting stalled stream so the retry/fallback path can recover.")
-
     def _poll(self):
+        from agent.run_budget import run_budget_expired
+        from agent.bedrock_adapter import expire_stream_for_run_budget, fail_stale_stream
+
         t = threading.Thread(target=_context_thread_target(self._worker), daemon=True)
         t.start()
         while t.is_alive():
             t.join(timeout=0.3)
             self._raise_if_interrupted("Agent interrupted during Bedrock API call", worker=t)
+            if run_budget_expired(self.agent):
+                expire_stream_for_run_budget(self)
+                break
             stale_elapsed = time.time() - self.last_event
             if stale_elapsed > self.stale_timeout:
-                self._on_stale(stale_elapsed)
+                fail_stale_stream(
+                    self, stale_elapsed, bump_stale_streak=_bump_stale_streak,
+                    check_stale_giveup=_check_stale_giveup,
+                )
                 break
         # The Bedrock callback returns a PARTIAL response on interrupt without raising
         # (on_interrupt_check), so the in-loop raise may never fire. Re-check (#59999 area).
         self._raise_if_interrupted("Agent interrupted during Bedrock API call (post-worker)")
+        if run_budget_expired(self.agent):
+            expire_stream_for_run_budget(self)
         if self.result["error"] is not None:
             raise self.result["error"]
         # Success clears the cross-turn breaker (#58962).
@@ -2649,6 +2618,7 @@ class _StreamingCall(StreamingWaitMonitor):
         # Shared by the socket read timeout (``_stream_timeouts``) and the stale
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
+        self._run_budget_expired = False
         self.stream_attempt_lock = threading.Lock()
         self.stream_attempt_state: dict[str, Any] = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
         self._stale_counted_attempts: set[int] = set()  # breaker counts each attempt once
@@ -2868,17 +2838,6 @@ class _StreamingCall(StreamingWaitMonitor):
             finish_reason = "stop"
         self._mark_finish_seen(diag, finish_reason)
         return usage, finish_reason
-
-    def _check_retry_dispatch_allowed(self, stream_attempt_id: int | None = None) -> None:
-        if self._request_cancelled["value"] or self.agent._interrupt_requested:
-            self._cancel_current_stream_attempt("interrupt_before_stream_retry")
-            raise InterruptedError("Agent interrupted before stream retry")
-        if stream_attempt_id is not None and not self._stream_attempt_is_active(stream_attempt_id):
-            import httpx as _httpx
-            raise _httpx.RemoteProtocolError(f"stream attempt {stream_attempt_id} was superseded before send")
-        retry_err = getattr(self, "_last_retry_error", None)
-        if retry_err is not None and self._route_switched_under_request():
-            raise _RouteSwitchedRetryAbort(retry_err)
 
     def _open_chat_stream(self, stream_kwargs: dict[str, Any]):
         stream_attempt_id = getattr(self, "_active_stream_attempt_id", None)
@@ -3526,6 +3485,8 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
+        if self._stop_for_run_budget():
+            return False
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
@@ -3674,7 +3635,12 @@ class _StreamingCall(StreamingWaitMonitor):
                 _stream_attempt = self._stream_attempt
                 stream_attempt_id = self._start_stream_attempt()
                 # Else /stop closes the socket and the retry opens a fresh one (a full read timeout each).
-                self._check_retry_dispatch_allowed()
+                try:
+                    self._check_retry_dispatch_allowed()
+                except TimeoutError:
+                    if self._run_budget_expired:
+                        return
+                    raise
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))
@@ -3684,6 +3650,8 @@ class _StreamingCall(StreamingWaitMonitor):
                     return
                 except Exception as e:
                     self._close_managed_stream()
+                    if self._run_budget_expired:
+                        return
                     if not self._handle_stream_error(e, _stream_attempt, _max_stream_retries):
                         return
                     if self._route_switched_under_request():
@@ -3828,6 +3796,9 @@ class _StreamingCall(StreamingWaitMonitor):
                 self._book_owned_receipts()
                 if self._monitor_interrupted["yes"] or self.agent._interrupt_requested:
                     break
+                if run_budget.run_budget_expired(self.agent):
+                    self._run_budget_expired = True
+                    break
                 if self._route_switched_under_request():  # a /model during booking stops the reopen
                     self.result["error"] = handoff
                     break
@@ -3844,6 +3815,8 @@ class _StreamingCall(StreamingWaitMonitor):
             raise InterruptedError("Agent interrupted during streaming API call")
         if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
             raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
+        if self._run_budget_expired:
+            raise TimeoutError("Configured run budget expired during streaming API call")
         # Read the outcome once: an abandoned worker can still write into ``self.result`` later.
         error, response = self.result["error"], self.result["response"]
         if self._abandon_error is not None:

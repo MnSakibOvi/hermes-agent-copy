@@ -970,13 +970,10 @@ def _register_dispatch(
                     cap_by_route[route] = rt.get("cap") or max_async_children
             if record["slot_key"] not in active_slots:
                 for route, n_new in new_by_route.items():
-                    def _on_route(r):
-                        for rt in (r.get("routes") or [{"model": r.get("model"), "provider": r.get("provider")}]):
-                            if (rt.get("model"), rt.get("provider")) == route:
-                                return True
-                        return False
-                    route_active = sum(1 for r in _records.values()
-                                       if r.get("status") in _ACTIVE_STATES and _on_route(r))
+                    route_active = sum(
+                        1 for r in _records.values() if r.get("status") in _ACTIVE_STATES
+                        for rt in (r.get("routes") or [{"model": r.get("model"), "provider": r.get("provider")}])
+                        if (rt.get("model"), rt.get("provider")) == route)
                     if route_active + n_new > cap_by_route[route]:
                         return 0, {"status": "rejected", "error": (
                             f"Async delegation capacity reached on route {route[0] or '?'}"
@@ -1107,6 +1104,7 @@ def dispatch_async_delegation(
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, progress_fn: Optional[Callable[[], tuple]] = None,
     provider: Optional[str] = None, cap: Optional[int] = None,
+    routes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
@@ -1120,7 +1118,7 @@ def dispatch_async_delegation(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn,
-        provider=provider, cap=cap)
+        provider=provider, cap=cap, routes=routes)
 
 
 def _batch_goal(goals, task_indexes):

@@ -482,7 +482,8 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
     routes = []
     for c in child_agents:
         c_model = getattr(c, "model", None) or unit_model
-        c_provider = _route_provider({"provider": getattr(c, "provider", None)}, unit.parent_agent)
+        c_provider = _route_provider({"provider": getattr(c, "requested_provider", None)
+                                      or getattr(c, "provider", None)}, unit.parent_agent)
         routes.append({"model": c_model, "provider": c_provider,
                        "cap": _get_max_concurrent_children(c_model, c_provider)})
     return dict(

@@ -146,6 +146,27 @@ class TestPerModelConcurrency(unittest.TestCase):
         _drain_pool()
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
+    def test_pool_counts_children_not_records(self, mock_cfg):
+        import threading
+        from agent.subagents import background as ad
+        ev = threading.Event()
+        def blocker():
+            ev.wait(timeout=30)
+            return {"status": "completed", "summary": "x"}
+        route = [{"model": "m", "provider": "openrouter", "cap": 2}] * 2
+        r1 = ad.dispatch_async_delegation_batch(goals=["a", "b"], context=None, toolsets=None,
+            role="leaf", model="m", session_key="", runner=blocker, max_async_children=5,
+            provider="openrouter", cap=2, routes=route)
+        self.assertEqual(r1["status"], "dispatched")
+        # A second single-child unit on the same route must be rejected: 2 children already active.
+        r2 = ad.dispatch_async_delegation(goal="g2", context=None, toolsets=None, role="leaf",
+            model="m", provider="openrouter", cap=2, session_key="", runner=blocker, max_async_children=5,
+            routes=[{"model": "m", "provider": "openrouter", "cap": 2}])
+        self.assertEqual(r2["status"], "rejected")
+        ev.set()
+        _drain_pool()
+
+    @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_inherited_route_cap_uses_parent_provider(self, mock_cfg):
         from agent.subagents.config import _route_provider, _get_max_concurrent_children
         cfg = {"max_concurrent_children": 10,

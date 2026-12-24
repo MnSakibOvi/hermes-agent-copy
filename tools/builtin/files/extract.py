@@ -444,18 +444,59 @@ def _extract_notebook(path: str, *, display_path: Optional[str] = None) -> str:
     return _joined(out, "Notebook contains no readable cells")
 
 
+_MAX_ZIP_MEMBERS = 10_000
+
+
 @contextlib.contextmanager
 def _open_zip(path: str, kind: str) -> Generator[zipfile.ZipFile, None, None]:
     """Open an OOXML package; bad-zip/OS failures (body included) become ExtractionError."""
     try:
         with zipfile.ZipFile(path) as zf:
+            if len(zf.infolist()) > _MAX_ZIP_MEMBERS:
+                raise ExtractionError(f"{kind} archive exceeds safe member limit ({_MAX_ZIP_MEMBERS:,} entries)")
             yield zf
     except (zipfile.BadZipFile, OSError) as exc:
         bad_zip = isinstance(exc, zipfile.BadZipFile)
         raise ExtractionError(f"Not a valid {kind}: {exc}" if bad_zip else str(exc)) from exc
 
 
-def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
+_MAX_ZIP_MEMBER_BYTES = 25 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024
+_MAX_EXTRACTED_TEXT_CHARS = 10 * 1024 * 1024
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    name: str,
+    *,
+    max_member_bytes: int = _MAX_ZIP_MEMBER_BYTES,
+    budget: Optional[list[int]] = None,
+) -> bytes:
+    """Read a zip member with strict decompressed size bounds to prevent zip bombs."""
+    info = zf.getinfo(name)
+    remaining = budget[0] if budget is not None else _MAX_ZIP_TOTAL_BYTES
+    limit = min(max_member_bytes, remaining)
+    if info.file_size > limit or limit <= 0:
+        raise ExtractionError(
+            f"Archive member '{name}' exceeds safe decompressed size limit ({info.file_size} > {max(limit, 0)} bytes)"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(min(65536, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ExtractionError(f"Archive member '{name}' exceeds safe decompressed size limit ({limit} bytes)")
+            chunks.append(chunk)
+    if budget is not None:
+        budget[0] = max(0, budget[0] - total)
+    return b"".join(chunks)
+
+
+def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False, *, budget: Optional[list[int]] = None) -> Any:
     """Parse a package part; ``optional`` parts yield an empty element when absent or malformed."""
     # Call-time: read_file imports this module for every file, and a session left running across an update
     # keeps an environment that may predate the dependency; only the OOXML paths may need it.
@@ -465,7 +506,7 @@ def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
     from defusedxml.common import DefusedXmlException
 
     try:
-        return SafeET.fromstring(zf.read(name))
+        return SafeET.fromstring(_read_zip_member_bounded(zf, name, budget=budget))
     except (KeyError, ET.ParseError, DefusedXmlException) as exc:
         if optional:
             return ET.Element("missing")
@@ -476,17 +517,37 @@ def _zip_xml(zf: zipfile.ZipFile, name: str, optional: bool = False) -> Any:
 
 
 def _extract_docx(path: str) -> str:
+    budget = [_MAX_ZIP_TOTAL_BYTES]
     with _open_zip(path, "DOCX") as zf:
-        root = _zip_xml(zf, "word/document.xml")
+        root = _zip_xml(zf, "word/document.xml", budget=budget)
     w = f"{{{_NS_W}}}"
+    p_tag, t_tag, rt_tag = f"{w}p", f"{w}t", f"{w}rt"
     breaks = {f"{w}tab": "\t", f"{w}br": "\n", f"{w}cr": "\n"}
     lines: list[str] = []
-    for para in root.iter(f"{w}p"):
-        # w:rt is the ruby (phonetic) guide over w:rubyBase; it annotates the text, it is not text.
-        guide = {n for rt in para.iter(f"{w}rt") for n in rt.iter()}
-        text = "".join(
-            (n.text or "") if n.tag == f"{w}t" else breaks.get(n.tag, "")
-            for n in para.iter() if n not in guide)
+    emitted_chars = 0
+    for para in root.iter(p_tag):
+        # Collect only this paragraph's own text runs without descending into nested <w:p>
+        # (prevents O(depth * N) quadratic amplification on nested paragraphs) or <w:rt> ruby guides.
+        parts: list[str] = []
+        stack = list(reversed(para))
+        while stack:
+            node = stack.pop()
+            tag = node.tag
+            if tag == p_tag or tag == rt_tag:
+                continue
+            if tag == t_tag:
+                if node.text:
+                    parts.append(node.text)
+            elif tag in breaks:
+                parts.append(breaks[tag])
+            if len(node):
+                stack.extend(reversed(node))
+        text = "".join(parts)
+        emitted_chars += len(text) + 1
+        if emitted_chars > _MAX_EXTRACTED_TEXT_CHARS:
+            raise ExtractionError(
+                f"DOCX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+            )
         lines.extend(text.split("\n"))
     return _joined(lines, "DOCX contains no extractable text")
 
@@ -503,21 +564,27 @@ def _extract_xlsx(path: str) -> str:
     from defusedxml.common import DefusedXmlException
 
     s, r, pr = f"{{{_NS_S}}}", f"{{{_NS_REL}}}", f"{{{_NS_PKG_REL}}}"
+    budget = [_MAX_ZIP_TOTAL_BYTES]
+    char_budget = [_MAX_EXTRACTED_TEXT_CHARS]
     with _open_zip(path, "XLSX") as zf:
         names = set(zf.namelist())
-        sst = _zip_xml(zf, "xl/sharedStrings.xml", optional=True)
+        sst = _zip_xml(zf, "xl/sharedStrings.xml", optional=True, budget=budget)
         shared = [_xlsx_string_text(item, s) for item in sst.iter(f"{s}si")]
-        rels_root = _zip_xml(zf, "xl/_rels/workbook.xml.rels", optional=True)
+        rels_root = _zip_xml(zf, "xl/_rels/workbook.xml.rels", optional=True, budget=budget)
         rels = {rel.get("Id", ""): rel.get("Target", "")
                 for rel in rels_root.iter(f"{pr}Relationship") if rel.get("Id")}
         out: list[str] = []
-        for sheet in _zip_xml(zf, "xl/workbook.xml").iter(f"{s}sheet"):
+        for sheet in _zip_xml(zf, "xl/workbook.xml", budget=budget).iter(f"{s}sheet"):
             target = rels.get(sheet.get(f"{r}id", ""), "").lstrip("/")
             part = posixpath.normpath(target if target.startswith("xl/") else f"xl/{target}")
             if sheet.get("state", "visible") in {"hidden", "veryHidden"} or part not in names:
                 continue
             with contextlib.suppress(ET.ParseError, DefusedXmlException):
-                lines = _sheet_lines(zf.read(part), shared)
+                lines = _sheet_lines(
+                    _read_zip_member_bounded(zf, part, budget=budget),
+                    shared,
+                    char_budget=char_budget,
+                )
                 out += [f"# ── Sheet: {sheet.get('name', 'Sheet')} ──", *(lines or ["(empty)"]), ""]
     return _joined(out, "XLSX has no visible sheets with content")
 
@@ -529,7 +596,9 @@ def _col_index(ref: str) -> int:
     return max(idx - 1, 0)
 
 
-def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
+def _sheet_lines(
+    xml_bytes: bytes, shared: list[str], *, char_budget: Optional[list[int]] = None,
+) -> list[str]:
     """Every row as tab-separated text, after a notice when the sheet is too wide to show whole."""
     # health: allow PLC0415 -- call-time, see _zip_xml
     from defusedxml import ElementTree as SafeET
@@ -537,12 +606,19 @@ def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
     root = SafeET.fromstring(xml_bytes)
     s = f"{{{_NS_S}}}"
     rows: list[dict[int, str]] = []
+    parsed_budget = char_budget[0] if char_budget is not None else None
     for row in root.iter(f"{s}row"):
         cells: dict[int, str] = {}
         col = -1
         for cell in row.iter(f"{s}c"):
             col = _col_index(cell.get("r", "")) if cell.get("r") else col + 1
             if value := _cell_value(cell, shared, s):
+                if parsed_budget is not None:
+                    parsed_budget -= len(value) + 1
+                    if parsed_budget < 0:
+                        raise ExtractionError(
+                            f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                        )
                 cells[col] = value
         rows.append(cells)
     while rows and not any(value.strip() for value in rows[-1].values()):
@@ -553,10 +629,25 @@ def _sheet_lines(xml_bytes: bytes, shared: list[str]) -> list[str]:
     kept = min(width, _MAX_XLSX_COLS, max(256, _MAX_XLSX_GRID_CELLS // len(rows)))
     lines = []
     if width > kept:
-        lines.append(f"[Only the first {kept:,} of this sheet's {width:,} columns are shown; {width - kept:,} are "
-                     "missing below. Read the file with Python (e.g. openpyxl) for the others.]")
+        notice = (f"[Only the first {kept:,} of this sheet's {width:,} columns are shown; {width - kept:,} are "
+                  "missing below. Read the file with Python (e.g. openpyxl) for the others.]")
+        if char_budget is not None:
+            char_budget[0] -= len(notice) + 1
+            if char_budget[0] < 0:
+                raise ExtractionError(
+                    f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                )
+        lines.append(notice)
     for cells in rows:
         last = max((col for col in cells if col < kept), default=-1)
+        if char_budget is not None:
+            # Charge empty-column tab padding and the row newline before joining so sparse rows cannot bypass budget.
+            line_len = (last + sum(len(value) for c, value in cells.items() if c < kept) + 1) if last >= 0 else 1
+            char_budget[0] -= line_len
+            if char_budget[0] < 0:
+                raise ExtractionError(
+                    f"XLSX extracted text exceeds safe output size limit ({_MAX_EXTRACTED_TEXT_CHARS:,} chars)"
+                )
         lines.append("\t".join(cells.get(col, "") for col in range(last + 1)))
     return lines
 

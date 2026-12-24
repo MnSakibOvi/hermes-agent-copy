@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest'
 
-import { hermesApi, setApiRequestConnection } from './client'
+import { hermesApi, HermesGateway, setApiRequestConnection } from './client'
 
 describe('hermesApi in-flight GET coalescing', () => {
   const originalDesktop = window.hermesDesktop
@@ -49,5 +49,23 @@ describe('hermesApi in-flight GET coalescing', () => {
     void hermesApi({ body: { a: 1 }, method: 'POST', path: '/api/config' })
 
     expect(api).toHaveBeenCalledTimes(5)
+  })
+
+  it('fetches fresh profiles.list after a cli.exec argv profile edit (no settled-response cache)', async () => {
+    const gw = new HermesGateway()
+    const dispatch = vi
+      .spyOn(gw as unknown as { dispatchRequest: (...args: unknown[]) => Promise<unknown> }, 'dispatchRequest')
+      .mockResolvedValueOnce({ profiles: [{ description: 'old', name: 'bot' }] })
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ profiles: [{ description: 'new', name: 'bot' }] })
+
+    expect(await gw.request('profiles.list', { include_sessions: false })).toEqual({
+      profiles: [{ description: 'old', name: 'bot' }]
+    })
+    await gw.request('cli.exec', { argv: ['profile', 'describe', 'bot', '--text', 'new'] })
+    expect(await gw.request('profiles.list', { include_sessions: false })).toEqual({
+      profiles: [{ description: 'new', name: 'bot' }]
+    })
+    expect(dispatch).toHaveBeenCalledTimes(3)
   })
 })

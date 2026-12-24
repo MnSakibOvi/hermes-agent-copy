@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { type ComponentProps, type SetStateAction, useCallback, useEffect, useMemo, useState } from 'react'
+import { type ComponentProps, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { type SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -43,7 +43,7 @@ import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-
 import { $unconfirmedPinWrites } from '@/store/session-pin-sync'
 import { $removedSessionIds } from '@/store/session-removal'
 import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
-import { markSessionUnread } from '@/store/session-unread-remote'
+import { isSessionInUnreadSlices, markSessionUnread } from '@/store/session-unread-remote'
 import { $sessionWindows } from '@/store/session-windows'
 import { $archivedSessions, $archivedSessionsLoading, loadArchivedSessions } from '@/store/sidebar-archive'
 import { $sidebarEffectiveHideMessaging, $sidebarMessagingEligible } from '@/store/sidebar-messaging'
@@ -351,30 +351,37 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     () => ambiguousSessionIds([...all, ...rows], ambientOwner),
     [all, ambientOwner, rows]
   )
+  const onResumePropRef = useRef(props.onResumeSession)
+  onResumePropRef.current = props.onResumeSession
+  const handleResumeSession = useCallback((id: string, row?: SessionInfo) => {
+    // A provisional row has no stored conversation to resume: it fronts the
+    // draft tab (or main workspace) that already owns the unsent prompt.
+    if (row?.provisional) {
+      openProvisionalChat(row.id)
+
+      return
+    }
+
+    onResumePropRef.current(id, row)
+  }, [])
+  const updateRowRef = useRef<(row: SessionInfo, field: 'pinned' | 'unread', value: boolean) => Promise<void>>(
+    async () => undefined
+  )
+  const handleUpdate = useCallback((row: SessionInfo, field: 'pinned' | 'unread', value: boolean) => {
+    void updateRowRef.current(row, field, value)
+  }, [])
   const shared = {
     contextSessions: all,
     searching: Boolean(query.trim()),
     markArchived: !showArchived,
     pinnedIds,
     pinPending: pinWrites.pending,
-    onResumeSession: (id: string, row?: SessionInfo) => {
-      // A provisional row has no stored conversation to resume: it fronts the
-      // draft tab (or main workspace) that already owns the unsent prompt.
-      if (row?.provisional) {
-        openProvisionalChat(row.id)
-
-        return
-      }
-
-      props.onResumeSession(id, row)
-    },
+    onResumeSession: handleResumeSession,
     onDeleteSession: props.onDeleteSession,
     onArchiveSession: props.onArchiveSession,
     onBranchSession: props.onBranchSession,
     ambiguousIds,
-    onUpdate: (row: SessionInfo, field: 'pinned' | 'unread', value: boolean) => {
-      void updateRow(row, field, value)
-    }
+    onUpdate: handleUpdate
   }
 
   async function updateRow(row: SessionInfo, field: 'pinned' | 'unread', value: boolean) {
@@ -387,11 +394,17 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
 
       await markSessionUnread(row, value)
       search.saveUnread(row, value)
-      await props.onRetrySessions()
+
+      // markSessionUnread already patches $sessions, $messagingSessions, and $cronSessions in place
+      // under $unreadWriteGuard; only pull the full sidebar when toggling an off-page row.
+      if (!isSessionInUnreadSlices(row)) {
+        await props.onRetrySessions()
+      }
     } catch (error) {
       notifyError(error, t.errors.genericFailure)
     }
   }
+  updateRowRef.current = updateRow
 
   async function loadMore() {
     setLoadingMore(true)

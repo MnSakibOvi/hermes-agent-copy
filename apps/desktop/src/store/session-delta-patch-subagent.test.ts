@@ -2,8 +2,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesApi from '@/hermes'
 import type { SessionInfo } from '@/hermes'
+import { nextDeltaFenceTick, recordDeltaRefreshCommit } from '@/store/delta-refresh-watermarks'
 import { $projectTree } from '@/store/projects'
-import { $sessions, setCronSessions, setMessagingSessions, setSessions } from '@/store/session'
+import {
+  $sessionProfilesUsage,
+  $sessions,
+  setCronSessions,
+  setMessagingSessions,
+  setSessionProfilesUsage,
+  setSessions
+} from '@/store/session'
 import { $removedSessionIds } from '@/store/session-removal'
 import { $archivedSessions } from '@/store/sidebar-archive'
 
@@ -184,5 +192,56 @@ describe('applySessionsChangeDelta subagent delegation', () => {
       touchedArchived: false
     })
     expect($sessions.get().map(r => r.id)).toEqual(['sub-on', 'stale-sub'])
+  })
+
+  it('keeps profile totals from a newer sidebar refresh when a delta arrives late', async () => {
+    const row = makeSession({ actual_cost_usd: 0, id: 'late', input_tokens: 100 })
+    setSessions([row])
+    getSessionMock.mockResolvedValueOnce(row)
+    const pending = applySessionsChangeDelta(
+      [
+        {
+          connectionId: 'local',
+          deletedIds: new Set<string>(),
+          fullRefresh: false,
+          profile: 'default',
+          sessionIds: new Set([row.id]),
+          treeChanged: false
+        }
+      ],
+      'local'
+    )
+    setSessions([{ ...row, actual_cost_usd: 0.5, input_tokens: 300 }])
+    setSessionProfilesUsage({ default: { cost_usd: 1, sessions: 1, tokens: 1000 } })
+    recordDeltaRefreshCommit({
+      connectionId: null,
+      kind: 'owner',
+      profile: 'default',
+      startedAt: nextDeltaFenceTick(),
+      target: 'recents'
+    })
+    await pending
+    expect($sessions.get()[0]?.input_tokens).toBe(300)
+    expect($sessionProfilesUsage.get().default).toEqual({ cost_usd: 1, sessions: 1, tokens: 1000 })
+  })
+
+  it('does not count an already-counted hidden root again on repeated delta notifications', async () => {
+    const row = { ...makeSession({ actual_cost_usd: 0.25, id: 'bot', input_tokens: 100 }), hidden: true }
+    setSessionProfilesUsage({ default: { cost_usd: 1, sessions: 1, tokens: 1000 } })
+    getSessionMock.mockResolvedValue(row)
+    const entries = [
+      {
+        connectionId: 'local',
+        deletedIds: new Set<string>(),
+        fullRefresh: false,
+        profile: 'default',
+        sessionIds: new Set([row.id]),
+        treeChanged: false
+      }
+    ]
+    await applySessionsChangeDelta(entries, 'local')
+    await applySessionsChangeDelta(entries, 'local')
+    expect($sessions.get()).toEqual([])
+    expect($sessionProfilesUsage.get().default).toEqual({ cost_usd: 1, sessions: 1, tokens: 1000 })
   })
 })

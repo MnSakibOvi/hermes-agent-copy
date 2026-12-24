@@ -221,6 +221,8 @@ export function useSimplifiedPinWrites(owner: string | null, refresh: () => void
     }
 
     // Hold through late list pages, then let server state win (same 10s window as classic pins).
+    let patchedInPlace = false
+
     if (!superseded.current.has(key)) {
       const retained = new Map($simplifiedPinnedRows.get())
 
@@ -230,8 +232,9 @@ export function useSimplifiedPinWrites(owner: string | null, refresh: () => void
         retained.delete(key)
       }
 
-      // The local pin set follows, or a stale id there re-pins an older chat when it next loads.
-      settleRemotePinWrite(capturedRow, value, edits)
+      // The local pin set and every loaded slice follow; reuse its match result
+      // so off-page rows still trigger a full list refresh below.
+      patchedInPlace = settleRemotePinWrite(capturedRow, value, edits)
 
       $simplifiedPinnedRows.set(retained)
       setWrites(current =>
@@ -239,7 +242,12 @@ export function useSimplifiedPinWrites(owner: string | null, refresh: () => void
       )
     }
 
-    await refresh()
+    // Only reload the full sidebar when the write was superseded or touched an off-page row
+    // absent from every loaded slice (e.g. a search hit). Loaded rows are already updated in
+    // place above and survive past the 10 s write-guard window even if sessions.changed lags.
+    if (!patchedInPlace) {
+      await refresh()
+    }
   }
 
   // Stable identities: the sidebar's derived pin list memo keys on these instead of missing every render.

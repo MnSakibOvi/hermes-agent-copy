@@ -8,6 +8,7 @@ import {
   recordSessionsNoticeForPortalSync,
   selectPortalOwnersForSyncQueue
 } from '@/app/chat/sidebar/portal/use-sync-portal-backend-projects'
+import { resolveLiveProjectFilter } from '@/app/chat/sidebar/project-filter'
 import { handleLifecycleEvent } from '@/app/session/hooks/use-message-stream/gateway-event/lifecycle'
 import type { GatewayEventContext } from '@/app/session/hooks/use-message-stream/gateway-event/types'
 import type { SessionInfo } from '@/hermes'
@@ -24,6 +25,7 @@ import {
 } from '@/store/live-sync'
 import { $portalProjectSessions, portalProjectCacheKey } from '@/store/portal-projects'
 import { $activeGatewayProfile, setShowAllProfiles } from '@/store/profile'
+import { $projectTree } from '@/store/projects'
 import { $sessions, setSessions } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
 import { $shellChoice } from '@/store/shell-variant'
@@ -379,6 +381,50 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
     expect(refreshSessions).not.toHaveBeenCalled()
     expect(mockState.refreshProjectTree).toHaveBeenCalledTimes(1)
     expect(refreshActiveTranscript).toHaveBeenCalledTimes(1)
+
+    // Deleting the last chat of an automatic project reloads projects.tree so the
+    // dropped project disappears and its active sidebar filter clears.
+    type ProjectTreeNode = ReturnType<typeof $projectTree.get>[number]
+    const autoA = {
+      id: '/work/a',
+      isAuto: true,
+      name: 'a',
+      profile: 'default',
+      repos: [],
+      sessionCount: 1,
+      sessions: [makeSession({ id: 's-last-in-a', profile: 'default' })]
+    } as unknown as ProjectTreeNode
+    const autoB = {
+      id: '/work/b',
+      isAuto: true,
+      name: 'b',
+      profile: 'default',
+      repos: [],
+      sessionCount: 1,
+      sessions: [makeSession({ id: 's-in-b', profile: 'default' })]
+    } as unknown as ProjectTreeNode
+    $projectTree.set([autoA, autoB])
+    mockState.refreshProjectTree.mockClear()
+    mockState.refreshProjectTree.mockImplementationOnce(async () => {
+      $projectTree.set([autoB])
+    })
+    await act(async () => {
+      vi.advanceTimersByTime(10_100)
+      notifySessionsChanged(
+        {
+          broadcast_id: 'delta-3',
+          changes: [{ deleted_ids: ['s-last-in-a'], profile: 'default', seq: 3, tree_changed: true }],
+          profiles: ['default']
+        },
+        { connectionId: 'local', replayEpoch: 'ep-1' }
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(mockState.refreshProjectTree).toHaveBeenCalledTimes(1)
+    expect($projectTree.get().map(project => project.id)).toEqual(['/work/b'])
+    expect(resolveLiveProjectFilter(['/work/a'], $projectTree.get())).toEqual([])
+    $projectTree.set([])
 
     unmount()
   })
@@ -1227,6 +1273,39 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
     })
 
     expect($sessions.get().find(r => r.id === 's-sec-1')?.title).toBe('Homelab renamed while uncovered')
+
+    unmount()
+  })
+
+  it('re-hydrates cron jobs when switching to another warm connection while gatewayState stays open', () => {
+    const refreshCronJobs = vi.fn(async () => undefined)
+    const requestGateway = vi.fn().mockResolvedValue({ sessions: [] })
+
+    const { rerender, unmount } = renderHook(
+      ({ conn }: { conn: string }) =>
+        useBackgroundSync({
+          activeConnectionId: conn,
+          activeGatewayProfile: 'default',
+          activeIsMessaging: false,
+          activeSessionId: null,
+          activeStoredSessionId: null,
+          freshDraftReady: false,
+          gatewayState: 'open',
+          refreshActiveTranscript: noop,
+          refreshCronJobs,
+          refreshCurrentModel: noop,
+          refreshHermesConfig: noop,
+          refreshMessagingSessions: noop,
+          refreshSessions: noop,
+          requestGateway,
+          updateSessionState: vi.fn()
+        }),
+      { initialProps: { conn: 'local' } }
+    )
+
+    expect(refreshCronJobs).toHaveBeenCalledTimes(1)
+    rerender({ conn: 'homelab' })
+    expect(refreshCronJobs).toHaveBeenCalledTimes(2)
 
     unmount()
   })

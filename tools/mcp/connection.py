@@ -25,6 +25,7 @@ from tools.mcp import events as _events
 from tools.mcp import handlers as _registration
 from tools.mcp import models as _models
 from tools.mcp import runtime as _lifecycle
+from tools.mcp import tasks as _tasks
 from tools.mcp import transport as _mcp_config
 from tools.mcp import transport as _transport
 from tools.mcp.auth import HermesTokenStorage, _oauth_interactive_enabled
@@ -1033,6 +1034,9 @@ class MCPServerTask:
         for handler in (self._sampling, self._elicitation):
             if handler:
                 kwargs.update(handler.session_kwargs())
+        if _tasks.tasks_enabled(self._config):
+            # Modern sessions only: the SDK drops the ad on legacy wires.
+            kwargs.update(_tasks.session_kwargs())
         return kwargs
 
     async def _negotiate_session(self, session, connect_timeout: float):

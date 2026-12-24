@@ -10,6 +10,7 @@ import { liveGroupChatNames } from './group-membership'
 import { closeGroupChatMainTab } from './group-panes'
 import { rpcMethodMissing } from './rpc-errors'
 import { ID } from './shared'
+import { useDocVisible } from './use-doc-visible'
 
 export const $canonicalGroupBindings = atom<Record<string, CanonicalGroupBinding>>({})
 // Bumped when this window creates or disbands a room, so the roster re-reads `groups.list` now.
@@ -284,12 +285,13 @@ export function useGatewayGroupRoomRead(): GatewayGroupRoomRead {
   const gateway = useValue(host.state.gateway)
   const revision = useValue($canonicalGroupListRevision)
   const disbanded = useValue($disbandedGatewayRooms)
+  const docVisible = useDocVisible()
 
   const { data, refetch } = useQuery({
     queryKey: [...ROOMS_KEY, connectionId, profile, hostWide],
     enabled: Boolean(connectionId && profile) && gateway === 'open',
     queryFn: () => listGatewayGroupRooms({ connectionId: connectionId!, profile }, hostWide),
-    refetchInterval: 10_000,
+    refetchInterval: docVisible ? 10_000 : false,
     retry: false,
     // Always stale, so the socket reopening (boot, reconnect, wake) re-reads at once.
     staleTime: 0

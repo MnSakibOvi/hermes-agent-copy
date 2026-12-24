@@ -963,15 +963,20 @@ def _register_dispatch(
             new_by_route: dict[tuple, int] = {}
             cap_by_route: dict[tuple, int] = {}
             for r in records:
-                route = (r.get("model"), r.get("provider"))
-                new_by_route[route] = new_by_route.get(route, 0) + 1
-                cap_by_route[route] = r.get("cap") or max_async_children
+                for rt in (r.get("routes") or [{"model": r.get("model"), "provider": r.get("provider"),
+                                                 "cap": r.get("cap")}]):
+                    route = (rt.get("model"), rt.get("provider"))
+                    new_by_route[route] = new_by_route.get(route, 0) + 1
+                    cap_by_route[route] = rt.get("cap") or max_async_children
             if record["slot_key"] not in active_slots:
                 for route, n_new in new_by_route.items():
-                    route_active = sum(
-                        1 for r in _records.values()
-                        if r.get("status") in _ACTIVE_STATES
-                        and (r.get("model"), r.get("provider")) == route)
+                    def _on_route(r):
+                        for rt in (r.get("routes") or [{"model": r.get("model"), "provider": r.get("provider")}]):
+                            if (rt.get("model"), rt.get("provider")) == route:
+                                return True
+                        return False
+                    route_active = sum(1 for r in _records.values()
+                                       if r.get("status") in _ACTIVE_STATES and _on_route(r))
                     if route_active + n_new > cap_by_route[route]:
                         return 0, {"status": "rejected", "error": (
                             f"Async delegation capacity reached on route {route[0] or '?'}"
@@ -1004,7 +1009,7 @@ def _register_dispatch(
 def _dispatch_record(
     *, delegation_id: str, goal: str, goals: Optional[list[str]], context: Optional[str],
     toolsets: Optional[list[str]], role: str, model: Optional[str], provider: Optional[str] = None,
-    cap: Optional[int] = None, session_key: str,
+    cap: Optional[int] = None, routes: Optional[list[dict[str, Any]]] = None, session_key: str,
     parent_session_id: Optional[str], dispatched_at: float, origin_ui_session_id: str,
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]],
     progress_fn: Optional[Callable[[], tuple]], slot_key: Optional[str] = None,
@@ -1015,7 +1020,7 @@ def _dispatch_record(
     return {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
         "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role,
-        "model": model, "provider": provider, "cap": cap,
+        "model": model, "provider": provider, "cap": cap, "routes": routes,
         "session_key": session_key, "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id, "parent_session_id": parent_session_id,
         **_capture_routing_origin(),
@@ -1141,6 +1146,7 @@ def dispatch_async_delegation_batch(
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None, registration: Optional[Callable] = None,
     provider: Optional[str] = None, cap: Optional[int] = None,
+    routes: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -1152,7 +1158,7 @@ def dispatch_async_delegation_batch(
     delegation_id = delegation_id or _new_delegation_id()
     if registration is not None:
         return registration(delegation_id, runner)
-    unit = dict(delegation_id=delegation_id, model=model, provider=provider, cap=cap,
+    unit = dict(delegation_id=delegation_id, model=model, provider=provider, cap=cap, routes=routes,
                 interrupt_fn=interrupt_fn, progress_fn=progress_fn,
                 task_indexes=task_indexes, task_transcripts=task_transcripts)
     with registered_batch(

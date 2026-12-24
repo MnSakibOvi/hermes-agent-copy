@@ -477,10 +477,19 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
     unit_model = unit.creds["model"] or next(
         (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None)
     unit_provider = _route_provider(unit.creds, unit.parent_agent)
+    # Mixed batches carry zeroed creds; the binding route is the tightest child route, so
+    # record every child's resolved route to keep per-route admission honest across callers.
+    routes = []
+    for c in child_agents:
+        c_model = getattr(c, "model", None) or unit_model
+        c_provider = _route_provider({"provider": getattr(c, "provider", None)}, unit.parent_agent)
+        routes.append({"model": c_model, "provider": c_provider,
+                       "cap": _get_max_concurrent_children(c_model, c_provider)})
     return dict(
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
         model=unit_model, provider=unit_provider,
         cap=_get_max_concurrent_children(unit_model, unit_provider),
+        routes=routes or None,
         interrupt_fn=_interrupt, delegation_id=unit_id,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.

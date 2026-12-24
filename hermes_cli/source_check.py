@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -24,6 +25,11 @@ logger = logging.getLogger(__name__)
 UPDATE_AVAILABLE_NO_COUNT = -1
 _UPDATE_CHECK_CACHE_SECONDS = 24 * 3600
 _UPDATE_CHECK_FAILURE_CACHE_SECONDS = 3600
+_UPDATE_CHECK_NETWORK_FAILURE_CACHE_SECONDS = 120
+# Only pure HTTP transport tuning keys are replayed for remote read-only probes. Execution-
+# relevant keys (extraHeader, credential helpers, sshCommand, hooks, protocol.*) stay isolated.
+_HTTP_TRANSPORT_KEY_RE = re.compile(
+    r"^http(?:\..+)?\.(proxy|version|lowspeedlimit|lowspeedtime)$", re.IGNORECASE)
 _RUNTIME_LOOKUP_SECONDS = 8.0
 
 
@@ -97,6 +103,60 @@ def _git_run(args: list[str], *, cwd: Optional[Path] = None, timeout: float = 5,
         return None
 
 
+def _user_http_transport_overrides(base_env: dict) -> list[tuple[str, str]]:
+    """Read the user's ``http.*`` transport keys from system+global git config, in scope order.
+
+    ``noninteractive_git_env`` blanks ``GIT_CONFIG_GLOBAL``/``SYSTEM`` so users whose proxy
+    lives in ``http.https://github.com.proxy`` silently lose it on probes. Replaying only the
+    transport whitelist over ``GIT_CONFIG_KEY_n`` keeps hook/pager/credential isolation intact.
+    """
+    env = dict(base_env)
+    for key in list(env):
+        if key == "GIT_CONFIG_PARAMETERS" or key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
+            env.pop(key, None)
+    env.pop("GIT_CONFIG_COUNT", None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    out: list[tuple[str, str]] = []
+    for scope in ("--system", "--global"):
+        try:
+            proc = subprocess.run(
+                ["git", "config", scope, "--null", "--list"],
+                capture_output=True, timeout=5, stdin=subprocess.DEVNULL, env=env, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        for record in (proc.stdout or b"").split(b"\0"):
+            if not record:
+                continue
+            key_b, sep, val_b = record.partition(b"\n")
+            key = key_b.decode("utf-8", "replace")
+            if sep and _HTTP_TRANSPORT_KEY_RE.match(key):
+                # last value wins per key in git config, except multi-valued proxy rules per URL;
+                # replaying entries in git's own order preserves git's resolution semantics.
+                out.append((key, val_b.decode("utf-8", "replace")))
+    return out
+
+
+def remote_source_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``source_git_env`` plus the user's whitelisted HTTP proxy/transport settings."""
+    env = source_git_env()
+    # Read proxy config from the caller's real environment (before source_git_env blanked global config).
+    extra = _user_http_transport_overrides(dict(base_env if base_env is not None else os.environ))
+    if not extra:
+        return env
+    try:
+        start = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        start = 0
+    for offset, (key, value) in enumerate(extra):
+        env[f"GIT_CONFIG_KEY_{start + offset}"] = key
+        env[f"GIT_CONFIG_VALUE_{start + offset}"] = value
+    env["GIT_CONFIG_COUNT"] = str(start + len(extra))
+    return env
+
+
 def remote_git_run(argv: list[str], *, cwd, timeout: float) -> Optional[subprocess.CompletedProcess]:
     """A git command that talks to a remote, or None when it timed out (spawn failure raises).
 
@@ -108,7 +168,7 @@ def remote_git_run(argv: list[str], *, cwd, timeout: float) -> Optional[subproce
     from hermes_cli._subprocess_compat import bounded_probe_run
 
     return bounded_probe_run(argv, timeout=timeout, cwd=str(cwd) if cwd is not None else None,
-                             env=source_git_env(), raise_on_spawn_failure=True, owned=True)
+                             env=remote_source_git_env(), raise_on_spawn_failure=True, owned=True)
 
 
 def _git_stdout(args: list[str], *, cwd: Path, timeout: int = 5, git: str = "git") -> Optional[str]:
@@ -319,7 +379,10 @@ def _cached_status(cache_file: Path, identity: dict, now: float) -> Optional[dic
             and isinstance(cached.get("status"), dict) and cached["status"].get("supported") is True):
         return None
     status = cached.get("status", {})
-    ttl = _UPDATE_CHECK_FAILURE_CACHE_SECONDS if status.get("error") else _UPDATE_CHECK_CACHE_SECONDS
+    is_network_failure = status.get("error") and "network error" in str(status.get("message", "")).lower()
+    ttl = (_UPDATE_CHECK_NETWORK_FAILURE_CACHE_SECONDS if is_network_failure
+           else _UPDATE_CHECK_FAILURE_CACHE_SECONDS if status.get("error")
+           else _UPDATE_CHECK_CACHE_SECONDS)
     ts = cached.get("ts")
     return status if isinstance(ts, (float, int)) and 0 <= now - ts < ttl else None
 

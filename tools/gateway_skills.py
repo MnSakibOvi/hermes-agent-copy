@@ -78,9 +78,20 @@ class _CachedGuide:
     payload: dict[str, Any]
 
 
-GUIDES = (GatewaySkillEntry(
-    name="gateway:hosted-artifacts", description="Use when publishing, reading or updating Hosted Artifacts.",
-    toolkit="artifacts", gate="hosted-artifacts"),)
+GUIDES = (
+    GatewaySkillEntry(
+        name="gateway:hosted-artifacts",
+        description="Use when publishing, reading or updating Hosted Artifacts.",
+        toolkit="artifacts",
+        gate="hosted-artifacts",
+    ),
+    GatewaySkillEntry(
+        name="gateway:talaria",
+        description="Use for Talaria email & calendar: read, draft, send, block.",
+        toolkit="talaria",
+        gate="talaria",
+    ),
+)
 
 _CACHE_LOCK = threading.Lock()
 _MEMORY_CACHE: dict[tuple[str, str, str, str], _CachedGuide] = {}

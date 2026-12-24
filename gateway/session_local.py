@@ -631,6 +631,7 @@ def local_session_info(authority, ref):
     else:
         source = policy.source if policy else live.source.platform.value
     info = {'source': source,
+            'stored_session_id': ref.session_id,
             'model': (getattr(agent, 'model', policy.current_model(authority) if policy else None) if agent is not None
                       else _lazy_model(authority, policy)),
             'provider': _session_provider(authority, agent, policy),

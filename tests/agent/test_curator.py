@@ -300,6 +300,74 @@ def test_unresolvable_reference_is_kept_verbatim(curator_env, tmp_path, monkeypa
     }
 
 
+def test_local_workorder_freeze_protects_skill_until_window_closes(curator_env, monkeypatch):
+    import json
+
+    curator = curator_env["curator"]
+    usage = curator_env["usage"]
+    home = curator_env["home"]
+    skill = _write_skill(home / "skills", "workorder-report")
+    sibling = _write_skill(home / "skills", "workorder-report-other")
+    _backdate(usage, skill.name, 200)
+    _backdate(usage, sibling.name, 200)
+
+    registry = home / "dispatch" / "verify_windows.json"
+    registry.parent.mkdir()
+    window = {
+        "id": "test-window",
+        "closed_at": "NULL",
+        "objects": {str(skill / "references" / "report.md"): {}},
+    }
+    registry.write_text(json.dumps({"windows": [window]}), encoding="utf-8")
+
+    listing = curator._render_candidate_list()
+    assert "- workorder-report  " not in listing
+    assert "- workorder-report-other  " in listing
+    prompts = []
+    monkeypatch.setattr(curator, "_run_llm_review", lambda prompt: prompts.append(prompt) or {})
+    for dry_run in (True, False):
+        curator._consolidation_pass("", "", dry_run, {skill.name, sibling.name})
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert "FROZEN WORKORDER WINDOWS" in prompt
+        assert "\n- workorder-report\n" in prompt
+        assert "test-window" not in prompt
+        assert str(home) not in prompt
+        assert "report.md" not in prompt
+    counts = curator.apply_automatic_transitions()
+    assert counts["skipped_frozen_window"] == 1
+    assert usage.load_usage()[skill.name]["state"] == usage.STATE_ACTIVE
+    assert usage.load_usage()[sibling.name]["state"] == usage.STATE_ARCHIVED
+    audit = (registry.parent / "curator_frozen_skips.jsonl").read_text(encoding="utf-8")
+    assert "state_transition_skipped" in audit
+
+    window["closed_at"] = "2026-11-25T10:00:00+08:00"
+    registry.write_text(json.dumps({"windows": [window]}), encoding="utf-8")
+    counts = curator.apply_automatic_transitions()
+    assert counts["archived"] == 1
+    assert usage.load_usage()[skill.name]["state"] == usage.STATE_ARCHIVED
+
+
+def test_local_curator_waits_when_freeze_registry_is_unreadable(curator_env, monkeypatch):
+    curator = curator_env["curator"]
+    usage = curator_env["usage"]
+    home = curator_env["home"]
+    skill = _write_skill(home / "skills", "workorder-report")
+    _backdate(usage, skill.name, 200)
+    registry = home / "dispatch" / "verify_windows.json"
+    registry.parent.mkdir()
+    registry.write_text('{"windows": [', encoding="utf-8")
+
+    assert curator.apply_automatic_transitions()["archived"] == 0
+    assert usage.load_usage()[skill.name]["state"] == usage.STATE_ACTIVE
+    prompts = []
+    monkeypatch.setattr(curator, "_run_llm_review", lambda prompt: prompts.append(prompt) or {})
+    _, review = curator._consolidation_pass("", "", False, {skill.name})
+    assert not prompts
+    assert "freeze registry" in review["summary"]
+    assert (registry.parent / "frozen_guard_warnings.jsonl").is_file()
+
+
 def test_unreferenced_skill_is_still_archived(curator_env, monkeypatch):
     """Guard against over-protecting: a skill no job mentions still ages out."""
     c = curator_env["curator"]

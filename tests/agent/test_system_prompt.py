@@ -360,12 +360,12 @@ class TestExecutionGuidanceInjection:
 
     def _prompt(self, model, execution_guidance="auto", *,
                 tool_use_enforcement=False,
-                valid_tool_names=("terminal", "read_file")):
+                valid_tool_names=("terminal", "read_file"), **fields):
         agent = _make_agent(
             valid_tool_names=list(valid_tool_names),
             model=model,
             _tool_use_enforcement=tool_use_enforcement,
-            _execution_guidance=execution_guidance,
+            _execution_guidance=execution_guidance, **fields,
         )
         return _stable_prompt(agent)
 
@@ -375,6 +375,18 @@ class TestExecutionGuidanceInjection:
                               tool_use_enforcement=False)
         assert "Execution discipline" in stable
         assert "Tool-use enforcement" not in stable
+
+    def test_gpt_family_gets_follow_through_in_place_of_generic_enforcement(self):
+        for model, own in (("openai/gpt-6.3-astra", True), ("google/gemini-3-pro", False), ("x-ai/grok-5", False)):
+            stable = self._prompt(model, tool_use_enforcement="auto")
+            assert ("# Following through" in stable) is own, model
+            assert ("# Tool-use enforcement" in stable) is not own, model
+        for off in (dict(tool_use_enforcement=False), dict(tool_use_enforcement="auto", valid_tool_names=())):
+            assert "# Following through" not in self._prompt("openai/gpt-6.3-astra", **off)
+        # Nobody is there to stop a repair: a saved check stays a check.
+        for unattended in (dict(platform="cron"), dict(platform="subagent"), dict(_delegate_depth=1)):
+            stable = self._prompt("openai/gpt-6.3-astra", tool_use_enforcement="auto", **unattended)
+            assert "# Following through" not in stable and "# Tool-use enforcement" in stable, unattended
 
     def test_claude_does_not_get_guidance_by_default(self):
         assert "Execution discipline" not in self._prompt(

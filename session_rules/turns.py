@@ -26,6 +26,7 @@ from session_rules.timestamps import strip_leading_timestamp_prefixes
 from session_rules.tool_result_order import (
     drop_stray_tool_results, order_tool_results_by_call, prune_unanswered_tool_calls,
 )
+from session_rules.channel_state import keep_newest_channel_state
 from session_rules.user_provenance import EXTRA_RUNTIME_USER_PREFIXES, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, UserRowProvenance, classify_user_row_provenance, reconcile_merged_display_identity, can_fold_user_sources
 
 logger = logging.getLogger(__name__)
@@ -1111,15 +1112,15 @@ def record_absorbed_message(
 ) -> None:
     """Merge-witness bookkeeping for every host fold of *dropped* into *survivor*.
 
-    The composite keeps the uid of the constituent whose text comes first and records every other
-    constituent's uid in ``_absorbed_message_uids`` (text order, no repeats). By default the survivor's
-    text leads; with *dropped_leads* the dropped dict's text was put first (the real user anchor folded
-    into a scaffolding turn), so its uid becomes the survivor's and the survivor's former uid is recorded.
-    A dict without a uid (unflushed, scaffolding, engine-authored) contributes nothing; an empty result
-    leaves the survivor untouched. The survivor's typed-ask stamp goes when *dropped* brought content (the row
-    now holds more than that one ask, so ``previous_message`` reads it as before stamps existed); an empty
-    turn leaves the content, and so the stamp, as they were.
+    The composite keeps the uid of the constituent whose text comes first and records every other constituent's uid in
+    ``_absorbed_message_uids`` (text order, no repeats). By default the survivor's text leads; with *dropped_leads* the
+    dropped dict's text was put first (the real user anchor folded into a scaffolding turn), so its uid becomes the
+    survivor's and the survivor's former uid is recorded. A dict without a uid (unflushed, scaffolding, engine-authored)
+    contributes nothing; an empty result leaves the survivor untouched. The survivor's typed-ask stamp goes when
+    *dropped* brought content (the row now holds more than that one ask, so ``previous_message`` reads it as before
+    stamps existed); an empty turn leaves the content, and so the stamp, as they were.
     """
+    keep_newest_channel_state([dropped, survivor] if dropped_leads else [survivor, dropped], [survivor], survivor)  # the survivor keeps the newer channel state
     if not _is_empty_content(dropped.get("content")):
         drop_typed_ask(survivor)
     survivor_uid = message_uid_or_none(survivor)

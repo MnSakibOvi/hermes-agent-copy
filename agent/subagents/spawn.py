@@ -740,8 +740,12 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
     ]
     max_children = min(route_caps)
     if len(runnable) > max_children:
+        tightest = runnable[route_caps.index(max_children)]
+        tight_route = (tightest.creds.get("model") or getattr(parent_agent, "model", None),
+                       _route_provider(tightest.creds, parent_agent))
         return tool_error(
-            f"Too many tasks: {len(runnable)} runnable, but max_concurrent_children is {max_children}. "
+            f"Too many tasks: {len(runnable)} runnable, but route {tight_route[0] or '?'} on "
+            f"{tight_route[1] or 'inherited'} allows only {max_children}. "
             "Split into smaller batches or raise delegation.max_concurrent_children / "
             "delegation.max_concurrent_children_by_model in config.yaml."
         )

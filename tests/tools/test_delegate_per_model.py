@@ -250,4 +250,4 @@ class TestPerModelConcurrency(unittest.TestCase):
         ))
         self.assertIn("error", result)
         self.assertIn("3 runnable", result["error"])
-        self.assertIn("max_concurrent_children is 2", result["error"])
+        self.assertIn("allows only 2", result["error"])

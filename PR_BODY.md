@@ -22,7 +22,8 @@ Fixes # (new feature; no existing issue)
 - `agent/subagents/config.py`: per-model cap resolver, `_effective_provider` (named custom provider lives in `requested_provider`, not the bare `custom` runtime class), `_route_provider` (direct-endpoint routes keep `custom`, inherited routes skip the bare sentinel), ceiling helper for advisory callers.
 - `agent/subagents/spawn.py`: pre-route gate on the ceiling; post-route minimum over runnable routes; refused routes do not count.
 - `agent/subagents/continuation.py`, `agent/turn_tool_round.py`: cap uses the child route with parent fallback and the delegation pin.
-- `agent/subagents/batch.py`, `agent/subagents/background.py`: async pool capacity uses the batch's resolved cap, counted per model.
+- `agent/subagents/batch.py`, `agent/subagents/background.py`: async pool capacity is per-route — each unit carries its model, provider and route cap, and admission counts active units per (model, provider) against that route's cap, not one global count.
+- `apps/docs/content/en/user-guide/features/delegation.md`: mixed batches use the tightest runnable route's cap (documented).
 - `gateway/run_auto_resume.py`, `tools/cronjob_tools.py`, `tui_gateway/methods_session.py`: advisory capacity uses the ceiling (the TUI `max_concurrent_children` field now reports that ceiling, not the route cap).
 - `tools/delegate_task_tool.py`: schema `maxItems` uses the pinned route cap; the ceiling only lifts a partial pin.
 - `hermes_cli/config_defaults.py`, `cli-config.yaml.example`, docs: new config key documented.

@@ -73,6 +73,30 @@ class TestPerModelConcurrency(unittest.TestCase):
         self.assertEqual(_get_max_concurrent_children(), 2)
 
     @patch("agent.subagents.config._load_config", return_value=CFG)
+    def test_pool_admits_per_route_not_per_model(self, mock_cfg):
+        import threading
+        from agent.subagents import background as ad
+        ev = threading.Event()
+        def blocker():
+            ev.wait(timeout=30)
+            return {"status": "completed", "summary": "x"}
+        # Same model, two providers, independent caps.
+        r1 = ad.dispatch_async_delegation(goal="task a", context=None, toolsets=None, role="leaf",
+            model="m", provider="openrouter", cap=2, session_key="", runner=blocker, max_async_children=2)
+        r2 = ad.dispatch_async_delegation(goal="task b", context=None, toolsets=None, role="leaf",
+            model="m", provider="custom", cap=1, session_key="", runner=blocker, max_async_children=2)
+        self.assertEqual(r1["status"], "dispatched")
+        self.assertEqual(r2["status"], "dispatched")
+        # openrouter route now full (cap 2, 1 active) -> one more admitted; custom route full (cap 1).
+        r3 = ad.dispatch_async_delegation(goal="task c", context=None, toolsets=None, role="leaf",
+            model="m", provider="openrouter", cap=2, session_key="", runner=blocker, max_async_children=2)
+        r4 = ad.dispatch_async_delegation(goal="task d", context=None, toolsets=None, role="leaf",
+            model="m", provider="custom", cap=1, session_key="", runner=blocker, max_async_children=2)
+        self.assertEqual(r3["status"], "dispatched")
+        self.assertEqual(r4["status"], "rejected")
+        ev.set()
+
+    @patch("agent.subagents.config._load_config", return_value=CFG)
     def test_route_provider_skips_bare_custom_parent(self, mock_cfg):
         from agent.subagents.config import _route_provider
         parent = types.SimpleNamespace(provider="custom", requested_provider=None)

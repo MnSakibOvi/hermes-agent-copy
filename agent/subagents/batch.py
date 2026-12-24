@@ -473,10 +473,14 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
         for c in child_agents:
             _signal_child_stop(c, "Async delegation cancelled")
 
+    from agent.subagents.config import _get_max_concurrent_children
+    unit_model = unit.creds["model"] or next(
+        (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None)
+    unit_provider = unit.creds.get("provider")
     return dict(
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
-        model=unit.creds["model"] or next(
-            (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None),
+        model=unit_model, provider=unit_provider,
+        cap=_get_max_concurrent_children(unit_model, unit_provider),
         interrupt_fn=_interrupt, delegation_id=unit_id,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.

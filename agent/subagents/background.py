@@ -958,11 +958,22 @@ def _register_dispatch(
                 return 0, {**failed, "error": ADMISSION_CONFLICT_ERROR}
             active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values()
                             if r.get("status") in _ACTIVE_STATES}
-            route_model = record.get("model")
-            route_active = {r.get("slot_key") or r["delegation_id"] for r in _records.values()
-                            if r.get("status") in _ACTIVE_STATES and r.get("model") == route_model}
-            if record["slot_key"] not in active_slots and len(route_active) >= max_async_children:
-                return 0, {"status": "rejected", "error": capacity_error}
+            # Per-route admission: group the new units by (model, provider) and check each
+            # group's active count + new units against that route's cap, not one global count.
+            new_by_route: dict[tuple, int] = {}
+            cap_by_route: dict[tuple, int] = {}
+            for r in records:
+                route = (r.get("model"), r.get("provider"))
+                new_by_route[route] = new_by_route.get(route, 0) + 1
+                cap_by_route[route] = r.get("cap") or max_async_children
+            if record["slot_key"] not in active_slots:
+                for route, n_new in new_by_route.items():
+                    route_active = sum(
+                        1 for r in _records.values()
+                        if r.get("status") in _ACTIVE_STATES
+                        and (r.get("model"), r.get("provider")) == route)
+                    if route_active + n_new > cap_by_route[route]:
+                        return 0, {"status": "rejected", "error": capacity_error}
             _records.update(additions)
             live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
         _persist_dispatch(*records)
@@ -988,7 +999,8 @@ def _register_dispatch(
 
 def _dispatch_record(
     *, delegation_id: str, goal: str, goals: Optional[list[str]], context: Optional[str],
-    toolsets: Optional[list[str]], role: str, model: Optional[str], session_key: str,
+    toolsets: Optional[list[str]], role: str, model: Optional[str], provider: Optional[str] = None,
+    cap: Optional[int] = None, session_key: str,
     parent_session_id: Optional[str], dispatched_at: float, origin_ui_session_id: str,
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]],
     progress_fn: Optional[Callable[[], tuple]], slot_key: Optional[str] = None,
@@ -998,7 +1010,8 @@ def _dispatch_record(
     is_batch = goals is not None
     return {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
-        "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role, "model": model,
+        "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role,
+        "model": model, "provider": provider, "cap": cap,
         "session_key": session_key, "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id, "parent_session_id": parent_session_id,
         **_capture_routing_origin(),
@@ -1084,6 +1097,7 @@ def dispatch_async_delegation(
     session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN, progress_fn: Optional[Callable[[], tuple]] = None,
+    provider: Optional[str] = None, cap: Optional[int] = None,
 ) -> dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
@@ -1097,6 +1111,7 @@ def dispatch_async_delegation(
         parent_session_id=parent_session_id, runner=runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn,
+        provider=provider, cap=cap,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or run this task synchronously (background=false). "
@@ -1129,6 +1144,7 @@ def dispatch_async_delegation_batch(
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_transcripts: Optional[dict[str, str]] = None, registration: Optional[Callable] = None,
+    provider: Optional[str] = None, cap: Optional[int] = None,
 ) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
@@ -1140,7 +1156,8 @@ def dispatch_async_delegation_batch(
     delegation_id = delegation_id or _new_delegation_id()
     if registration is not None:
         return registration(delegation_id, runner)
-    unit = dict(delegation_id=delegation_id, model=model, interrupt_fn=interrupt_fn, progress_fn=progress_fn,
+    unit = dict(delegation_id=delegation_id, model=model, provider=provider, cap=cap,
+                interrupt_fn=interrupt_fn, progress_fn=progress_fn,
                 task_indexes=task_indexes, task_transcripts=task_transcripts)
     with registered_batch(
         [unit], goals=goals, context=context, toolsets=toolsets, role=role, session_key=session_key,

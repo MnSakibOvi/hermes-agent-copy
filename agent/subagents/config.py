@@ -22,7 +22,6 @@ _DEFAULT_MAX_CONCURRENT_CHILDREN = 10
 _HIGH_CONCURRENCY_WARNED = False
 MAX_DEPTH = 1  # flat by default: parent (0) -> child (1); deeper needs max_spawn_depth
 _MIN_SPAWN_DEPTH = 1  # floor for the configurable cap; MAX_DEPTH stays the default
-_LEGACY_MAX_ASYNC_WARNED = False
 # No default wall-clock cap on children: legitimate heavy work (deep reviews, research fan-outs, slow reasoning
 # models) was being killed mid-task. Stuck-child detection is the heartbeat staleness monitor;
 # delegation.child_timeout_seconds opts back in.
@@ -212,17 +211,6 @@ def _get_max_concurrent_children_ceiling(*, config: Optional[dict] = None) -> in
             if parsed is not None:
                 ceiling = max(ceiling, parsed)
     return ceiling
-
-def _get_max_async_children(model: Optional[str] = None, provider: Optional[str] = None) -> int:
-    """Legacy alias kept only for the one-time deprecation warning on a stale
-    ``delegation.max_async_children`` key; the cap itself is ``max_concurrent_children``."""
-    if _load_config().get("max_async_children") is not None:
-        _warn_once(
-            "_LEGACY_MAX_ASYNC_WARNED", "delegation.max_async_children is deprecated and ignored; "
-            "delegation.max_concurrent_children now caps background delegations too. "
-            "Remove the stale key from config.yaml.",
-        )
-    return _get_max_concurrent_children(model, provider)
 
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group

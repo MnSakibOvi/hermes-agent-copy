@@ -848,6 +848,11 @@ error.
 delegation:
   # max_iterations: null                    # Max turns per child (default: null = unlimited; a positive int caps)
   # max_concurrent_children: 10             # Parallel children per batch (default: 10)
+  # max_concurrent_children_by_model:       # Per-route override keyed "provider:model" (bare model also matches;
+  #                                          # custom: prefix normalized, case-insensitive, floor 1).
+  #   "openrouter:google/gemini-3-flash-preview": 20
+  # Mixed batches use the tightest runnable route's cap: one low-cap task blocks a
+  # larger high-cap batch in the same call.
   # independent_completions: false          # true = each task/group returns as it finishes (default: one message per call)
   # gateway_mode: auto                      # auto | inline | background (see Messaging chats without interim messages)
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)

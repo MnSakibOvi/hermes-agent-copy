@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from agent.subagents.background import ADMISSION_FAILED, REPORTS_FULL, RETIRING, _new_delegation_id, record_unit_child
 from agent.subagents.child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
-from agent.subagents.config import _get_max_async_children
 from agent.subagents.live_log import show_transcript_paths
 from agent.subagents.progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, describe_subagent_failure, format_batch_tag,
@@ -474,10 +473,24 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
         for c in child_agents:
             _signal_child_stop(c, "Async delegation cancelled")
 
+    from agent.subagents.config import _get_max_concurrent_children, _route_provider
+    unit_model = unit.creds["model"] or next(
+        (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None)
+    unit_provider = _route_provider(unit.creds, unit.parent_agent)
+    # Mixed batches carry zeroed creds; the binding route is the tightest child route, so
+    # record every child's resolved route to keep per-route admission honest across callers.
+    routes = []
+    for c in child_agents:
+        c_model = getattr(c, "model", None) or unit_model
+        c_requested = getattr(c, "requested_provider", None)
+        c_provider = _route_provider({"provider": c_requested} if c_requested else {}, unit.parent_agent)
+        routes.append({"model": c_model, "provider": c_provider,
+                       "cap": _get_max_concurrent_children(c_model, c_provider)})
     return dict(
         # creds["model"] is None when delegation.model is blank (children inherit): report what the child runs on.
-        model=unit.creds["model"] or next(
-            (getattr(c, "model", None) for c in child_agents if getattr(c, "model", None)), None),
+        model=unit_model, provider=unit_provider,
+        cap=_get_max_concurrent_children(unit_model, unit_provider),
+        routes=routes or None,
         interrupt_fn=_interrupt, delegation_id=unit_id,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.
@@ -518,7 +531,7 @@ def _dispatch_background(batch: _Batch) -> str:
     session_key, origin_ui_session_id = _resolve_async_session_key(parent_agent, batch.origin_ui_session_id)
     routing = dict(
         session_key=session_key, origin_ui_session_id=origin_ui_session_id, origin_session_id=wake_sid,
-        parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=_get_max_async_children(),
+        parent_session_id=getattr(parent_agent, "session_id", None), max_async_children=batch.max_children,
     )
 
     units = [replace(unit, refused=[]) for unit in _units_of(batch)]

@@ -37,7 +37,7 @@ from agent.context_compressor_prellm import PreLlmSkipMixin
 from agent.context_compressor_window import CompactionWindowMixin, summary_tail_offset, summary_view
 from agent.context_compressor_prune import (
     _failure_suffix, _json_dict, _payload_failure_suffix, _result_dict, _result_failure_suffix,
-    ProactivePruneMixin, delegate_stub, fallback_tool_action, search_stub, stub_arguments, terminal_stub, tool_output_text,
+    ProactivePruneMixin, unfinished_outcome, is_outcome_stub, delegate_stub, fallback_tool_action, search_stub, stub_arguments, terminal_stub, tool_output_text,
 )
 from agent.context_compressor_summary import (
     SummaryDispatchMixin, format_tool_result_for_summary, render_tool_call_for_summary, render_tool_calls_for_summary,
@@ -687,7 +687,8 @@ _PRUNED_TOOL_PLACEHOLDER = "[Old tool output cleared to save context space]"
 
 def _is_summary_stub(content: str) -> bool:
     """True for a ``[tool] ... (N chars)`` summary (a prune-only one may carry the rule) or a lean-tail demotion stub."""
-    return (s := without_skill_safety_rule(content)).startswith("[") and (" chars)" in s or " chars result)" in s) and len(s) < 400 or is_demoted_stub(s)
+    s = without_skill_safety_rule(content)
+    return is_outcome_stub(s) or is_demoted_stub(s) or (s.startswith("[") and len(s) < 400 and (" chars)" in s or " chars result)" in s))
 
 
 def _is_demotable_text(content: Any, min_prune_chars: int) -> bool:
@@ -745,7 +746,7 @@ def _skill_view_failed(content: Any) -> bool:
     if not isinstance(content, str):
         return False
     return bool(_result_failure_suffix(content)) or (
-        content.startswith("[skill_view] ") and " FAILED" in content.split(" (", 1)[0])
+        content.startswith("[skill_view] ") and (is_outcome_stub(content) or " FAILED" in content.split(" (", 1)[0]))
 
 
 def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
@@ -1748,11 +1749,7 @@ _TOOL_RESULT_SUMMARIZERS = {
 
 
 def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> str | None:
-    """Summary for a call an approval or write guard refused (``BLOCKED: ...`` / ``status``
-    ``blocked``/``pending_approval``), else None. The per-tool summarizers describe the call as done
-    ("ran ...", "wrote to ..."), which would turn a user's denial into a record of the action and
-    drop the "do not retry" instruction. Strictly below _PRUNE_MIN_CHARS, like the clarify summary,
-    so later prune passes keep it."""
+    """Preserve non-completion and no-retry instructions before any tool-specific success summary."""
     payload = _result_dict(content)
     status = payload.get("status")
     error = payload.get("error") if isinstance(payload.get("error"), str) else ""
@@ -1764,9 +1761,11 @@ def _summarize_refused_tool_result(tool_name: str, args: dict, content: str) -> 
         outcome = "BLOCKED, not run"
         if "NOT consented" in error:
             outcome += "; the user did NOT consent, do not retry or reach the same outcome another way"
-    else:
+    elif (outcome := unfinished_outcome(tool_name, content)) is None:
         return None
     target = _str_arg(args, "command") or _str_arg(args, "path")
+    if not target and not outcome.startswith(("BLOCKED", "awaiting")):
+        target = stub_arguments(args).strip()
     target = f" `{target if len(target) <= 60 else target[:57] + '...'}`" if target else ""
     return f"[{tool_name}]{target} {outcome}"[:_PRUNE_MIN_CHARS - 1]
 

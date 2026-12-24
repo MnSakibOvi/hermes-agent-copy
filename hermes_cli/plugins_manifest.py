@@ -629,11 +629,19 @@ def _env_name_list(value: Any) -> list:
 MANIFEST_FILES = ("plugin.yaml", "plugin.yml", "plugin.json")
 
 
-def declared_version(text: str) -> str:
+def parsed_manifest_version(manifest: Mapping[str, Any]) -> str | None:
+    """A missing version is empty. Only a non-string scalar needs the original spelling."""
+    raw = manifest.get("version", "")
+    return raw.strip() if isinstance(raw, str) else None
+
+
+def declared_version(text: str, *, parsed: Any = None) -> str:
     """The ``version`` a manifest's text declares, spelled as written: ``version: 1.10`` is ``1.10``, not
     the float ``1.1``. JSON is YAML, so ``plugin.json`` reads here too. The agent row and the app's
     desktop-half marker both read versions here; Electron's marker writer parses the same text with
     YAML's failsafe schema (``packageVersion`` in ``desktop-plugins-root.ts``)."""
+    if isinstance(parsed, Mapping) and (version := parsed_manifest_version(parsed)) is not None:
+        return version
     data = yaml.text_load(text) if yaml is not None else None
     version = data.get("version") if isinstance(data, Mapping) else None
     return version.strip() if isinstance(version, str) else ""
@@ -680,7 +688,7 @@ def parse_manifest_file(
         for own_name in (str(name), key):  # a category plugin's id comes from its folder, not its name
             legacy_config_key(legacy_key, own_name)
         return PluginManifest(
-            name=name, version=declared_version(text),
+            name=name, version=declared_version(text, parsed=data),
             description=data.get("description", ""), author=_display_author(data.get("author", "")),
             requires_env=_env_name_list(data.get("requires_env")),
             optional_env=_env_name_list(data.get("optional_env")),

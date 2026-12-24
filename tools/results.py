@@ -42,11 +42,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, NamedTuple
 from uuid import uuid4
 
+from agent.context_compressor_tail import without_skill_safety_rule
+from agent.message_metadata import is_unread_excerpt
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
-from hermes_constants import hermes_home_key
-from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
+from hermes_constants import get_hermes_home, hermes_home_key
+from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text, spillover_names_in_text
+from session_rules.turns import _DB_PERSISTED_MARKER
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
 logger = logging.getLogger(__name__)
@@ -596,14 +599,35 @@ def write_pruned_original(content: str, session_id: str, tool_name: str, tool_ca
 # back. A result whose write fails keeps its full body; the files share the spillover sweeper above.
 
 ARCHIVE_POINTER_SEP = " — full result: "
-_ARCHIVE_POINTER_RE = re.compile(r" — full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
 _ARCHIVE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")  # the names the writer makes and the sweeper finds
+_PRUNED_REF_RE = re.compile(r"cache/pruned/" + _ARCHIVE_NAME_RE.pattern)
+_PRUNED_STUB_PATH_RE = re.compile(r"(?:[^\r\n]*/)?" + _PRUNED_REF_RE.pattern)
+
+
+def _trailing_archive_path(body: str) -> str | None:
+    """Match the suffix written by _with_pointer, not a path quoted earlier in tool output."""
+    _, sep, path = without_skill_safety_rule(body).rpartition(ARCHIVE_POINTER_SEP)
+    if not sep or not _PRUNED_STUB_PATH_RE.fullmatch(path):
+        return None
+    # A display path may contain spaces, but prose before a path is not a directory.
+    if " " in path and not path.startswith(("/", "~/")) and path[1:3] != ":/":
+        if not path.startswith(get_hermes_home().as_posix() + "/"):
+            return None
+    return path
 
 
 def has_archive_pointer(content: str) -> bool:
-    """True for a prune stub that names its archived original: already shortened, never re-summarized
-    (the pointer is the only way back to the body)."""
-    return len(content) < 2_000 and ARCHIVE_POINTER_SEP in content and _ARCHIVE_POINTER_RE.search(content) is not None
+    """A short stub already names its archived original, the only way back to the body."""
+    return len(content) < 2_000 and ARCHIVE_POINTER_SEP in content and _trailing_archive_path(content) is not None
+
+
+def with_tool_result_notice(message: dict[str, Any], notice: str) -> str:
+    """Keep an archive pointer last so the next compaction still recognizes the original."""
+    content = message.get("content", "")
+    if has_archive_pointer(content) or (is_unread_excerpt(message) and _trailing_archive_path(content)):
+        stub, sep, pointer = content.rpartition(ARCHIVE_POINTER_SEP)
+        return f"{stub}\n\n{notice}{sep}{pointer}"
+    return f"{content}\n\n{notice}"
 
 
 def _with_pointer(content: Any, display_path: str) -> Any:
@@ -680,9 +704,20 @@ def archive_pruned_originals(
                 or not isinstance(replacement, dict) or replacement.get("content") == original.get("content")):
             continue
         body = original.get("content")
-        if isinstance(body, str) and has_archive_pointer(body):
-            continue
+        if isinstance(body, str) and ARCHIVE_POINTER_SEP in body:
+            # A long source path can push an unread excerpt past the short-stub limit.
+            if is_unread_excerpt(original) and (path := _trailing_archive_path(body)):
+                rows[i] = {**replacement, "content": _with_pointer(replacement.get("content"), path)}
+                continue
+            if has_archive_pointer(body):
+                continue
         text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+        # The sweep scans stored messages, never files inside cache/pruned. Until the first
+        # flush, archiving just the preview could hide the only reference to the full spill.
+        if (not original.get(_DB_PERSISTED_MARKER) and PERSISTED_OUTPUT_TAG in text
+                and spillover_names_in_text(text) - spillover_names_in_text(_row_text(replacement))):
+            rows[i], reverted = dict(original), reverted + 1
+            continue
         call_id = str(original.get("tool_call_id") or "")
         tool_name, tool_args = call_at[i]
         if (read_back := _readback_archive_path(tool_name, tool_args)) is not None:
@@ -741,12 +776,18 @@ def archive_list_for_summary(named: set[str], kept: list[dict[str, Any]]) -> str
     whatever the summarizer wrote."""
     from hermes_constants import get_hermes_home
 
-    missing = named - pruned_archive_refs(kept)
-    if not missing:
+    if not named:
         return ""
     home = get_hermes_home()
-    paths = [path for ref in sorted(missing) if (path := _archive_stub_path(str(home / ref)))]
-    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(f"\n- {path}" for path in paths) if paths else ""
+    paths = {ref: path for ref in sorted(named) if (path := _archive_stub_path(str(home / ref)))}
+    # An anchor like "Home/cache/pruned/a.json" is enough for retention, but the model
+    # needs the full path ("~/Agent Home/cache/pruned/a.json") to open the original.
+    for row in kept:
+        text = _row_text(row)
+        for match in _PRUNED_REF_RE.finditer(text):
+            if (path := paths.get(match[0])) and text.endswith(path, 0, match.end()):
+                del paths[match[0]]
+    return "\n\n" + ARCHIVE_LIST_HEADING + "".join(f"\n- {path}" for path in paths.values()) if paths else ""
 
 
 def discard_archives(paths: list[str]) -> None:

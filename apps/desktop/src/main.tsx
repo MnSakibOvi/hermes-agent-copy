@@ -32,6 +32,7 @@ import { createRoot } from 'react-dom/client'
 import { HashRouter } from 'react-router'
 
 import App from './app'
+import { reopenLastChatBeforeRender } from './app/contrib/hooks/use-remembered-navigation'
 import { scheduleTerminalWorkspacePreload } from './app/right-sidebar/terminal/persistent'
 import { startTerminalFontPrewarm } from './app/right-sidebar/terminal/terminal-font'
 import { installTitlebarBandProperty } from './app/shell/use-touch-titlebar'
@@ -39,6 +40,7 @@ import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
 import { ProfileI18nProvider as I18nProvider } from './i18n/profile-provider'
+import { installBootFrame } from './lib/boot-frame'
 import { installClipboardShim } from './lib/clipboard'
 import { listenForCloudSignIn } from './lib/cloud-signin'
 import { installImeEscapeGuard } from './lib/ime'
@@ -83,6 +85,7 @@ installShellAttribute()
 // (session pop-outs, HUD, Browser) have no sidebar and their own boot flow;
 // hydrating a shared cache there would paint another window's rows.
 if (!isAuxiliaryWindow()) {
+  installBootFrame()
   installSidebarSnapshotBoot()
 }
 // The redesign's boot installers (accent, density, artwork, scale, sheets, browser chrome) follow
@@ -136,6 +139,7 @@ if (winParam === 'overlay') {
   installRendererAnimationPauseState()
   startTerminalFontPrewarm()
   scheduleTerminalWorkspacePreload()
+  reopenLastChatBeforeRender()
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>

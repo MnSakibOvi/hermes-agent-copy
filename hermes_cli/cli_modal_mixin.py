@@ -1234,6 +1234,8 @@ class CLIModalMixin:
 
         ``why`` (which policy asked, what saved choices already cover) is shown under the
         description, the panel's truncatable tail, so it never pushes the command or choices off.
+        The unverified model context a command gate ends the description with goes after ``why``
+        as ``context``: the panel shows it only in the rows the description and ``why`` leave.
 
         Choices: once / session / always / deny (see ``_approval_choices``), plus 'view' for long
         commands; ``kind`` picks the card copy (``hermes_cli/cli_approval_kinds.py``). ``jobs`` (a
@@ -1241,9 +1243,11 @@ class CLIModalMixin:
         ``include``. ``_approval_lock`` serializes concurrent requests (parallel delegation subtasks)
         so the shared ``_approval_state`` / ``_approval_deadline`` aren't clobbered.
         """
+        from approval.model_context import split_context_block
         from cli import CLI_CONFIG, _DIM, _RST, _cprint
         from hermes_cli.cli_tui_mixin import _approval_panel_rows
 
+        description, context = split_context_block(description)
         card = approval_card(kind)
         subject = card.subject(command, description)[0]
         with self._approval_lock:
@@ -1255,6 +1259,7 @@ class CLIModalMixin:
                 "command": command,
                 "description": f"{description}\n{why}" if why else description,
                 "kind": kind,
+                "context": context,
                 "choices": card.choices(self._approval_choices(
                     command,
                     allow_permanent=allow_permanent,

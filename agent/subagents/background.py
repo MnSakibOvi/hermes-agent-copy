@@ -973,7 +973,11 @@ def _register_dispatch(
                         if r.get("status") in _ACTIVE_STATES
                         and (r.get("model"), r.get("provider")) == route)
                     if route_active + n_new > cap_by_route[route]:
-                        return 0, {"status": "rejected", "error": capacity_error}
+                        return 0, {"status": "rejected", "error": (
+                            f"Async delegation capacity reached on route {route[0] or '?'}"
+                            f" ({route_active} running, cap {cap_by_route[route]}). Wait for one to finish,"
+                            " or raise delegation.max_concurrent_children / "
+                            "delegation.max_concurrent_children_by_model in config.yaml.")}
             _records.update(additions)
             live_units = sum(1 for r in _records.values() if r.get("status") in _LIVE_STATES)
         _persist_dispatch(*records)

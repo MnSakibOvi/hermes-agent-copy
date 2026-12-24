@@ -1,6 +1,9 @@
 import { fileUrlToNativePath } from '@hermes/shared'
 
+import { hermesApiAs, type ResolvedOwner } from '@/api/client'
+import { BrowserApiError } from '@/lib/browser-transport'
 import { mediaTagValues } from '@/lib/chat-messages/parts'
+import { isUnroutedRestPath } from '@/lib/gateway-rpc'
 import {
   downloadGatewayMediaFile,
   type GatewayFileOrigin,
@@ -615,6 +618,101 @@ type SessionMessagePageLoader = (
   page: { limit: number; offset: number }
 ) => Promise<Pick<SessionMessagesResponse, 'messages' | 'pagination'>>
 
+/** Most stats one transcript scan keeps in flight: a Library refresh can index hundreds of local
+ *  records, and firing them all at once would flood the gateway. */
+const LOCAL_FILE_STAT_CONCURRENCY = 6
+
+/** A record naming a local file: an absolute path the gateway can resolve without a session
+ *  (POSIX, Windows drive or UNC). `file://` URLs and `~`/relative paths stay out — deciding
+ *  those needs path resolution the renderer leaves to the gateway. */
+export function isLocalFileArtifact(artifact: ArtifactRecord): boolean {
+  return (
+    (artifact.kind === 'file' || artifact.kind === 'image') &&
+    /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(artifact.value)
+  )
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** The HTTP status an error carries, wherever the request went: `BrowserApiError` in a
+ *  browser-hosted session, a `status`/`statusCode` field, or the renderer's `"<status>: <body>"`
+ *  message prefix — Electron IPC rejections arrive as plain `Error`s that only keep the text. */
+function errorStatus(error: unknown): number | undefined {
+  if (error instanceof BrowserApiError) {
+    return error.status
+  }
+
+  const carried = error && typeof error === 'object' ? (error as { status?: unknown; statusCode?: unknown }) : null
+
+  for (const value of [carried?.status, carried?.statusCode]) {
+    if (typeof value === 'number' && Number.isInteger(value)) {
+      return value
+    }
+  }
+
+  const prefixed = /(?:^|\s)(\d{3}):/.exec(errorText(error))
+
+  return prefixed ? Number(prefixed[1]) : undefined
+}
+
+/** Only a handler's own `File not found` verdict drops a record. A 404 that answers a missing
+ *  route on an older backend ("No such API endpoint…"), a `Session not found`, the sandbox's
+ *  own not-found detail, and every non-404 outcome keep the record. */
+function isMissingFileVerdict(error: unknown): boolean {
+  return (
+    errorStatus(error) === 404 &&
+    !isUnroutedRestPath(error) &&
+    /"detail"\s*:\s*"File not found"/.test(errorText(error))
+  )
+}
+
+/** The session's own connection and profile: the Library and the item index read chats from every
+ *  profile and connection, and a stat must reach the gateway that owns the file, not the active
+ *  one. */
+function localFileOwner(session: SessionInfo): ResolvedOwner {
+  return { connectionId: session.connection_id ?? null, profile: session.profile ?? null }
+}
+
+/** Ask the gateway behind *owner* whether the file behind a local record still exists. */
+async function localFileExists(owner: ResolvedOwner, value: string): Promise<boolean> {
+  const query = new URLSearchParams({ path: value })
+
+  try {
+    await hermesApiAs<unknown>(owner, { path: `/api/fs/stat?${query.toString()}` })
+
+    return true
+  } catch (error) {
+    return !isMissingFileVerdict(error)
+  }
+}
+
+/** Drop records for local files the gateway reports as gone: a transcript keeps saying the agent
+ *  wrote a file long after cache pruning, temp-dir sweeps or a moved workspace removed it. */
+export async function dropMissingLocalFiles(
+  session: SessionInfo,
+  artifacts: ArtifactRecord[]
+): Promise<ArtifactRecord[]> {
+  const paths = Array.from(new Set(artifacts.filter(isLocalFileArtifact).map(artifact => artifact.value)))
+
+  if (!paths.length) {
+    return artifacts
+  }
+
+  const owner = localFileOwner(session)
+  const present = new Map<string, boolean>()
+
+  for (let start = 0; start < paths.length; start += LOCAL_FILE_STAT_CONCURRENCY) {
+    const batch = paths.slice(start, start + LOCAL_FILE_STAT_CONCURRENCY)
+    const results = await Promise.all(batch.map(value => localFileExists(owner, value)))
+
+    batch.forEach((value, index) => present.set(value, results[index] !== false))
+  }
+
+  return artifacts.filter(artifact => !isLocalFileArtifact(artifact) || present.get(artifact.value) !== false)
+}
+
 export async function loadArtifactsForSessions(
   sessions: SessionInfo[],
   loadPage: SessionMessagePageLoader,
@@ -732,7 +830,7 @@ async function scanSessionPages(
   }
 
   return {
-    artifacts: Array.from(found.values()),
+    artifacts: await dropMissingLocalFiles(session, Array.from(found.values())),
     ...(sawPagination && lastRowId !== undefined ? { indexedCount: offset, lastRowId } : {})
   }
 }

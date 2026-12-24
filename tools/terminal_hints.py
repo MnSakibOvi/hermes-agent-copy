@@ -1,4 +1,4 @@
-"""Output-pattern failure hints for the terminal tool.
+"""Output-pattern failure hints and diagnostic excerpts for the terminal tool.
 
 Extends the exit-code semantics table in ``terminal_tool`` with a bounded scan of failed-command
 output mapped to ONE short, actionable recovery hint. Rules: only fires on non-zero exit; first
@@ -135,14 +135,83 @@ _FAILURE_SHAPES = re.compile(
     r"|error: could not compile"              # cargo
     r"|error: aborting due to"                # rustc summary
     r"|Traceback \(most recent call last\)"   # python
-    r"|(?m:^(?:=+ )?\d+ failed)"              # pytest summary
+    r"|(?m:^(?:=+ )?[1-9]\d* failed)"         # pytest summary (nonzero count only)
     r"|(?m:^FAILED (?:\S+::|\S+\.py))"        # pytest per-test lines
     r"|compilation terminated\."              # gcc/clang
     r"|npm ERR!"                              # npm
     r"|BUILD FAILED|Build FAILED"             # gradle/msbuild/echoed fallbacks
-    r"|FAILED: "                              # ninja
+    r"|FAILED: (?!0\b)"                       # ninja (exclude zero-count summaries)
     r"|(?m:^make(?:\[\d+\])?: \*\*\*)"        # make
     r")")
+
+
+_DIAGNOSTIC_LINE = re.compile(
+    r"(?:^|:|\])\s*(?:fatal )?error(?:[ \t]+[A-Z]+\d+)?:(?!\s*(?:0|none|null|false|undefined|''|\"\")\s*$)"
+    r"|^\s*(?:[|+][ \t]*)?(?:(?:[A-Za-z_]\w*|<locals>)\.)*(?-i:(?:[A-Z]\w*)?(?:Error|Exception|ExceptionGroup)):"
+    r"|^\s*panic:",
+    re.IGNORECASE,
+)
+_PYTEST_E_EXCEPTION = re.compile(
+    r"E\s+(?:(?:[A-Za-z_]\w*|<locals>)\.)*(?-i:(?:[A-Z]\w*)?(?:Error|Exception|ExceptionGroup))(?::|$)"
+)
+_TB_GUTTER_RE = re.compile(r"^[ \t]*[|+][ \t]*")
+_TB_HEADERS = frozenset({
+    "Traceback (most recent call last):",
+    "Exception Group Traceback (most recent call last):",
+})
+
+
+def _is_traceback_exception_name(name: str) -> bool:
+    parts = name.split(".")
+    if not parts or not all(p.isidentifier() or p == "<locals>" for p in parts):
+        return False
+    leaf = parts[-1]
+    # Reject lowercase prose ("done") and all-caps log-level prefixes ("INFO", "WARNING").
+    return leaf != "<locals>" and leaf[0].isupper() and any(ch.islower() for ch in leaf)
+
+
+def first_failure_line(redacted_output: str) -> str | None:
+    """Find the first diagnostic, skipping Python's uninformative traceback header."""
+    # Avoid splitting a multi-megabyte log into a list or matching against a minified blob.
+    tb_remaining = 0
+    for match in re.finditer(r"[^\r\n]+", redacted_output):
+        if match.end() - match.start() > 4096:
+            continue
+        line = match.group()
+        body = _TB_GUTTER_RE.sub("", line, count=1) if line.lstrip().startswith(("|", "+")) else line
+        if body.strip() in _TB_HEADERS:
+            tb_remaining = 40
+            continue
+        if tb_remaining > 0:
+            if body and not body[0].isspace():
+                name = body.partition(":")[0]
+                if _is_traceback_exception_name(name):
+                    return line.strip()
+                tb_remaining -= 1
+            elif not body.strip():
+                tb_remaining -= 1
+        if line.startswith("E   ") and _PYTEST_E_EXCEPTION.match(line):
+            return line.strip()
+        if len(line) < 6:
+            continue
+        # Most build progress lines need neither regex. Traceback headers alone
+        # deliberately don't qualify: keep looking for the exception itself.
+        lower = line.lower()
+        if not (
+            "err" in lower
+            or "fail" in lower
+            or "exception" in lower
+            or "panic:" in lower
+            or "terminated." in lower
+            or "***" in line
+        ):
+            continue
+        if _DIAGNOSTIC_LINE.search(line) or (
+            "Traceback (most recent call last)" not in line
+            and _FAILURE_SHAPES.search(line)
+        ):
+            return line.strip()
+    return None
 
 
 def _first_token(command: str) -> str:

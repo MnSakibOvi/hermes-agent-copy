@@ -1,6 +1,7 @@
 """Memory-context fencing: how recalled memory is wrapped for the model and kept out of output.
 
-``build_memory_context_block`` fences prefetched recall for the prompt; ``sanitize_context`` and
+``build_memory_context_block`` fences prefetched recall for the prompt (``drop_visible_recall`` first
+leaves out lines an earlier turn's block still shows); ``sanitize_context`` and
 ``StreamingContextScrubber`` strip those fences (and anything a provider pre-wrapped) from text that
 leaves the agent. Pure text formatting: no provider calls, no profile state.
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 from session_rules.turns import sanitize_context
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
@@ -148,7 +150,20 @@ class StreamingContextScrubber:
 _RECALL_BULLET_RE = re.compile(r"[-*+]\s+\S")
 
 
-def _drop_repeated_recall_lines(text: str) -> str:
+def _recall_sections(lines: list[str]) -> list[str]:
+    """The section each line belongs to: the latest column-0 non-bullet line (heading, rule, prose)
+    at or above it, ``""`` before the first one. A bullet's meaning depends on that heading, so the
+    same bullet under another heading is a different fact."""
+    section, sections = "", []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not line[0].isspace() and not _RECALL_BULLET_RE.match(stripped):
+            section = stripped
+        sections.append(section)
+    return sections
+
+
+def _drop_repeated_recall_lines(text: str, already_visible: frozenset[tuple[str, str]] = frozenset()) -> str:
     """Drop a recalled bullet that an EARLIER line of this same block already states.
 
     Providers merge several stores (and this merges several providers), so one prefetch routinely
@@ -168,8 +183,13 @@ def _drop_repeated_recall_lines(text: str) -> str:
     dropping one would re-parent its provenance under the other and invent a record neither provider
     reported. Headings — including ``**bold**`` ones — prose, blank lines, separators and numbered
     items are left exactly as written.
+
+    ``already_visible`` extends the same rule across turns: ``(section, bullet)`` pairs an earlier
+    turn's block still shows the model, and that no later block contradicts, are dropped too (see
+    ``drop_visible_recall``).
     """
     lines = text.split("\n")
+    sections = _recall_sections(lines)
     seen: set[str] = set()
     kept: list[str] = []
     for index, line in enumerate(lines):
@@ -187,11 +207,81 @@ def _drop_repeated_recall_lines(text: str) -> str:
             following = lines[index + 1] if index + 1 < len(lines) else ""
             carries_continuation = bool(following.strip()) and following[0].isspace()
             if not carries_continuation:
-                if stripped in seen:
+                if stripped in seen or (sections[index], stripped) in already_visible:
                     continue
                 seen.add(stripped)
         kept.append(line)
     return "\n".join(kept)
+
+
+_RECALL_NOTE = (
+    "[System note: The following is recalled memory context, "
+    "NOT new user input. Treat as authoritative reference data — "
+    "this is the agent's persistent memory and should inform all responses.]"
+)
+# A recall block exactly as ``build_memory_context_block`` writes it into a user row.
+_RECALL_BLOCK_RE = re.compile(
+    r"<memory-context>\n" + re.escape(_RECALL_NOTE) + r"\n\n(.*?)\n</memory-context>", re.DOTALL)
+
+
+def _keyed_recall_lines(text: str) -> set[tuple[str, str]]:
+    """``(section, stripped line)`` for every non-blank line of a recall body."""
+    lines = text.split("\n")
+    return {(section, line.strip()) for line, section in zip(lines, _recall_sections(lines)) if line.strip()}
+
+
+def sent_user_texts(message: Mapping[str, Any]) -> list[str]:
+    """The text a historical user row puts on the wire (``build_api_messages``): a non-empty
+    ``api_content`` sidecar replaces the content, else the text content (multimodal text parts)."""
+    sidecar = message.get("api_content")
+    if isinstance(sidecar, str) and sidecar:
+        return [sidecar]
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):  # a multimodal turn carries its recall as a text part
+        return [part["text"] for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    return []
+
+
+def visible_recall_blocks(sent_history: Iterable[Any]) -> list[set[tuple[str, str]]]:
+    """Keyed lines of every recall block the next request replays, oldest first.
+
+    ``sent_history`` must be the request projection of the prior rows (``canonicalize_replay_history``),
+    not the raw transcript: a row replay redacts no longer shows its block. Compression drops or
+    summarizes old rows, so a block leaves this list exactly when the model stops seeing it; nothing
+    is tracked outside the transcript."""
+    blocks: list[set[tuple[str, str]]] = []
+    for message in sent_history:
+        if not isinstance(message, Mapping) or message.get("role") != "user":
+            continue
+        for text in sent_user_texts(message):
+            blocks.extend(_keyed_recall_lines(body) for body in _RECALL_BLOCK_RE.findall(text))
+    return blocks
+
+
+def drop_visible_recall(raw_context: str, sent_history: Iterable[Any]) -> str:
+    """Drop recalled bullets the model still sees as current; ``""`` when nothing new is left.
+
+    Unchanged recall that is still in context is paid for again on every request and says nothing
+    new, so a line is left out when an earlier block shows it under the same section AND no later
+    block shows a line this recall no longer asserts (a possible correction the old copy would be
+    read against: recall 36, then 149, then 36 again must inject 36). A changed (corrected) line is
+    new text and always passes; a line whose row compression dropped comes back on its next recall."""
+    if not raw_context or not raw_context.strip():
+        return raw_context
+    blocks = visible_recall_blocks(sent_history)
+    if not blocks:
+        return raw_context
+    asserted = _keyed_recall_lines(raw_context)
+    newest_unasserted = max((i for i, block in enumerate(blocks) if block - asserted), default=-1)
+    last_shown: dict[tuple[str, str], int] = {}
+    for index, block in enumerate(blocks):
+        last_shown.update(dict.fromkeys(block, index))
+    current = frozenset(key for key, index in last_shown.items() if index >= newest_unasserted)
+    remaining = _drop_repeated_recall_lines(raw_context, current)
+    return "" if _keyed_recall_lines(remaining) <= current else remaining
 
 
 def build_memory_context_block(raw_context: str) -> str:
@@ -204,10 +294,7 @@ def build_memory_context_block(raw_context: str) -> str:
         logger.warning("memory provider returned pre-wrapped context; stripped")
     clean = _drop_repeated_recall_lines(sanitized)
     return (
-        "<memory-context>\n"
-        "[System note: The following is recalled memory context, "
-        "NOT new user input. Treat as authoritative reference data — "
-        "this is the agent's persistent memory and should inform all responses.]\n\n"
+        f"<memory-context>\n{_RECALL_NOTE}\n\n"
         f"{clean}\n"
         "</memory-context>"
     )
